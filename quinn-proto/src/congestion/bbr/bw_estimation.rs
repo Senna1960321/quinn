@@ -145,19 +145,25 @@ impl BandwidthEstimation {
             self.app_limited_until = (self.total_acked + in_flight).max(1);
         }
         self.idle = in_flight == 0;
-        // A packet more than the packet threshold below the largest acknowledged is acknowledged,
-        // lost, or acknowledged while a path was being validated and so never reported: no ACK
-        // will ask for it again.
-        let below = match (space, largest_acked) {
-            (SpaceId::Data, Some(largest)) => largest.saturating_sub(PACKET_THRESHOLD),
-            _ => 0,
-        };
-        while self
-            .sent
-            .front()
-            .is_some_and(|sent| sent.done || sent.number < below)
-        {
-            self.sent.pop_front();
+        if in_flight == 0 {
+            self.sent.clear();
+        } else {
+            // Retain in-flight packets until settled by `on_ack` or `on_packet_lost` so high
+            // packet reordering on asymmetric paths does not evict slow-path samples prematurely.
+            // Packets acknowledged while a path is being validated are not reported here, so
+            // bound stale entries by packet-number distance and queue capacity.
+            let stale_below = match (space, largest_acked) {
+                (SpaceId::Data, Some(largest)) => largest.saturating_sub(MAX_UNREPORTED_GAP),
+                _ => 0,
+            };
+            while self.sent.len() > MAX_TRACKED_PACKETS
+                || self
+                    .sent
+                    .front()
+                    .is_some_and(|sent| sent.done || sent.number < stale_below)
+            {
+                self.sent.pop_front();
+            }
         }
 
         let (Some(newest), Some(delivered_time)) = (self.newest.take(), self.delivered_time) else {
@@ -206,8 +212,10 @@ impl BandwidthEstimation {
     }
 }
 
-/// RFC 9002's kPacketThreshold, quinn's default
-const PACKET_THRESHOLD: u64 = 3;
+/// Safety bound for packets acknowledged while a path was being validated and never reported
+const MAX_UNREPORTED_GAP: u64 = 2048;
+/// Upper bound on tracked in-flight send records to bound memory on extreme BDP links
+const MAX_TRACKED_PACKETS: usize = 8192;
 
 impl Display for BandwidthEstimation {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {

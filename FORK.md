@@ -159,6 +159,52 @@ minor line (0.12) is a merge of that line, done when sail moves its
   selective ACKs that retain allocations keep their charge, so another
   connection cannot reuse budget still backing those buffers (sail#52).
 
+- **Asymmetric dual-path reordering tolerance and BBR protection**
+  (`quinn-proto`): on routes that split packets of one flow across
+  asymmetric paths (for instance mixing sub-millisecond and ~50 ms paths,
+  with 40–120+ packets of reordering), three mechanisms previously
+  interacted to collapse throughput:
+  - *Adaptive loss thresholds and spurious-loss undo*: in the Data space,
+    `detect_lost_packets` adapts the effective packet-reordering threshold
+    (up to 512, decaying back to `TransportConfig::packet_threshold` once
+    delivery stays in order) from observed out-of-order ACK spans and
+    acknowledged recently-lost packets (tracked in a bounded `BTreeMap`
+    queried by ACK range; unambiguous in QUIC, which never reuses packet
+    numbers). When packet reordering is active, `loss_delay` folds in
+    `rtt + 4 * rttvar` and recent reordered packet RTT (leaving single-path
+    `loss_delay` unchanged), while immediate out-of-order ACKs contribute
+    zero-`ack_delay` RTT samples (assuming RFC 9000 §13.2.1 immediate ACKs;
+    if a peer delays ACKs on out-of-order packets via `ACK_FREQUENCY`,
+    `smoothed_rtt` and PTO include that peer delay). Data packet-number
+    encoding and the receiver deduplication window (`1025` packets) widen so
+    large reordering gaps neither wrap 1-byte packet numbers nor get dropped
+    as duplicates, and congestion-window cuts are undone only when every
+    lost ack-eliciting packet across the entire recovery epoch is confirmed
+    spurious.
+  - *Retained BBR delivery-rate records*: `BandwidthEstimation::end_acks`
+    no longer evicts unacknowledged send records more than 3 packet numbers
+    below `largest_acked`; entries stay until settled by `on_ack` or
+    `on_packet_lost` (bounded by a stale-gap and capacity guard), so fast
+    outlier ACKs do not discard bandwidth samples from slower primary-path
+    flights.
+  - *BBR dual-path BDP RTT floor and model-driven loss handling*: when
+    active packet reordering coincides with `smoothed_rtt > 4 * min_rtt`
+    and recent bimodal RTT samples (near-`min_rtt` packets or overtaken
+    packets with RTT at least `4/3` of the overtaking packet, distinguishing
+    bimodal dual-path routing under shared queueing from single-path
+    bufferbloat with minor reordering), BBR sizes its BDP target and gain
+    cycle from the windowed
+    minimum RTT of overtaken packets (capped by packet-weighted
+    `smoothed_rtt`, so a permanent route switch to a short path converges
+    within a few dozen packets without waiting for `MIN_RTT_EXPIRY`), and
+    gates packet-timed rounds on delivered pipe fraction so fast outliers
+    cannot spin `round_count` out of Startup prematurely. Legacy `quiche`
+    `RecoveryState::Conservation` window clamping on non-persistent loss is
+    intentionally omitted across all BBR users (unlike Linux BBRv1's
+    one-round packet conservation, keeping congestion control model-driven
+    under lossy or reordered paths as BBRv2/v3 do while still resetting to
+    `min_cwnd` on RFC 9002 persistent congestion) (sail#87).
+
 ## Ahead of the release
 
 The latest full upstream merge is the `0.11.x` line's tip as of

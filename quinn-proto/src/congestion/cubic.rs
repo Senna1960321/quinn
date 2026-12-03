@@ -56,6 +56,14 @@ impl State {
     }
 }
 
+#[derive(Debug, Clone)]
+struct UndoState {
+    window: u64,
+    ssthresh: u64,
+    recovery_start_time: Option<Instant>,
+    cubic_state: State,
+}
+
 /// The RFC8312 congestion controller, as widely used for TCP
 #[derive(Debug, Clone)]
 pub struct Cubic {
@@ -69,6 +77,7 @@ pub struct Cubic {
     /// after this time is acknowledged, QUIC exits recovery.
     recovery_start_time: Option<Instant>,
     cubic_state: State,
+    prior: Option<UndoState>,
     current_mtu: u64,
 }
 
@@ -81,6 +90,7 @@ impl Cubic {
             recovery_start_time: None,
             config,
             cubic_state: Default::default(),
+            prior: None,
             current_mtu: current_mtu as u64,
         }
     }
@@ -181,6 +191,17 @@ impl Controller for Cubic {
             return;
         }
 
+        self.prior = if _lost_bytes > 0 {
+            Some(UndoState {
+                window: self.window,
+                ssthresh: self.ssthresh,
+                recovery_start_time: self.recovery_start_time,
+                cubic_state: self.cubic_state.clone(),
+            })
+        } else {
+            None
+        };
+
         self.recovery_start_time = Some(now);
         let window = self.window as f64;
 
@@ -213,6 +234,17 @@ impl Controller for Cubic {
             self.cubic_state.cwnd_inc = 0;
 
             self.window = self.minimum_window();
+        }
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        if let Some(prior) = self.prior.take() {
+            if self.window < prior.window {
+                self.window = prior.window.max(self.minimum_window());
+                self.ssthresh = prior.ssthresh;
+                self.recovery_start_time = prior.recovery_start_time;
+                self.cubic_state = prior.cubic_state;
+            }
         }
     }
 

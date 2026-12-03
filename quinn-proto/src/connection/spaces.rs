@@ -1,5 +1,4 @@
 use std::{
-    cmp,
     collections::{BTreeMap, VecDeque},
     mem,
     ops::{Bound, Index, IndexMut, Range},
@@ -69,6 +68,25 @@ pub(super) struct PacketSpace {
     pub(super) immediate_ack_pending: bool,
     /// Number of packets sent in the current key phase
     pub(super) sent_with_keys: u64,
+
+    /// Adaptive packet-number reordering threshold learned from out-of-order ACKs and spurious
+    /// losses (0 when inactive, falling back to `TransportConfig::packet_threshold`).
+    pub(super) reordering_threshold: u64,
+    /// Recent RTT observed on genuinely reordered or spuriously lost packets.
+    pub(super) reordering_rtt: Duration,
+    /// Consecutive non-reordered acknowledgements since the last observed reordering event.
+    pub(super) in_order_packets_since_reorder: u64,
+    /// Bounded history of recently declared-lost packets keyed by packet number for spurious loss
+    /// detection.
+    pub(super) recent_lost: BTreeMap<u64, LostPacket>,
+    /// Monotonic counter identifying the active recovery-epoch loss group.
+    pub(super) loss_epoch: u64,
+    /// Start timestamp of the active congestion-recovery epoch, matching controller recovery
+    /// gating (`sent <= recovery_start_time`).
+    pub(super) undo_recovery_start: Option<Instant>,
+    /// Remaining unacknowledged ack-eliciting packets across all loss batches in `loss_epoch`;
+    /// reaching zero proves every loss since the last window reduction was spurious.
+    pub(super) spurious_epoch_remaining: Option<u64>,
 }
 
 impl PacketSpace {
@@ -100,6 +118,14 @@ impl PacketSpace {
             ping_pending: false,
             immediate_ack_pending: false,
             sent_with_keys: 0,
+
+            reordering_threshold: 0,
+            reordering_rtt: Duration::ZERO,
+            in_order_packets_since_reorder: 0,
+            recent_lost: BTreeMap::new(),
+            loss_epoch: 0,
+            undo_recovery_start: None,
+            spurious_epoch_remaining: None,
         }
     }
 
@@ -266,6 +292,226 @@ impl PacketSpace {
         // this shouldn't need to visit many packets before finishing one way or another.
         self.sent_packets.values().any(|x| x.size != 0)
     }
+
+    pub(super) fn reset_reordering(&mut self) {
+        self.reordering_threshold = 0;
+        self.reordering_rtt = Duration::ZERO;
+        self.in_order_packets_since_reorder = 0;
+        self.recent_lost.clear();
+        self.undo_recovery_start = None;
+        self.spurious_epoch_remaining = None;
+    }
+
+    pub(super) fn effective_packet_threshold(&self, configured: u32) -> u64 {
+        u64::from(configured).max(self.reordering_threshold)
+    }
+
+    pub(super) fn reordering_rtt(&self) -> Duration {
+        self.reordering_rtt
+    }
+
+    pub(super) fn has_reordering(&self) -> bool {
+        self.reordering_threshold > 0
+    }
+
+    /// Reference packet number for RFC 9000 §17.1 truncated packet-number encoding.
+    ///
+    /// Anchors at the older of `largest_acked_packet` and the earliest still-unacknowledged
+    /// packet so out-of-order fast ACKs do not narrow the encoded range while earlier slow-path
+    /// packets remain in transit.
+    pub(super) fn packet_number_base(&self) -> u64 {
+        let largest_acked = self.largest_acked_packet.unwrap_or(0);
+        match self.sent_packets.first_key_value() {
+            Some((&oldest_unacked, _)) => largest_acked.min(oldest_unacked),
+            None => largest_acked,
+        }
+    }
+
+    pub(super) fn record_reordering(
+        &mut self,
+        gap: u64,
+        rtt: Duration,
+        configured_threshold: u32,
+        spurious: bool,
+    ) {
+        let base = u64::from(configured_threshold);
+        if !spurious && gap < base {
+            return;
+        }
+        let cap = base.max(MAX_ADAPTIVE_PACKET_THRESHOLD);
+        let margin = (gap / 2).max(8);
+        let target = gap.saturating_add(margin).min(cap);
+        self.reordering_threshold = self.reordering_threshold.max(target);
+        self.reordering_rtt = self.reordering_rtt.max(rtt);
+        self.in_order_packets_since_reorder = 0;
+    }
+
+    pub(super) fn on_in_order_acks(
+        &mut self,
+        count: u64,
+        current_srtt: Duration,
+        configured_threshold: u32,
+    ) {
+        if self.reordering_threshold == 0 && self.reordering_rtt.is_zero() {
+            return;
+        }
+        self.in_order_packets_since_reorder =
+            self.in_order_packets_since_reorder.saturating_add(count);
+        if !current_srtt.is_zero()
+            && self.reordering_rtt > 4 * current_srtt
+            && self.in_order_packets_since_reorder >= 32
+        {
+            self.reordering_threshold /= 2;
+            self.reordering_rtt /= 2;
+            self.in_order_packets_since_reorder = 0;
+            if self.reordering_threshold <= u64::from(configured_threshold) {
+                self.reordering_threshold = 0;
+                self.reordering_rtt = Duration::ZERO;
+            }
+            return;
+        }
+        let interval = (self.reordering_threshold * 2).max(REORDER_DECAY_MIN_PACKETS);
+        if self.in_order_packets_since_reorder >= interval {
+            self.in_order_packets_since_reorder = 0;
+            self.reordering_threshold = self.reordering_threshold * 3 / 4;
+            self.reordering_rtt = self.reordering_rtt * 3 / 4;
+            if self.reordering_threshold <= u64::from(configured_threshold) {
+                self.reordering_threshold = 0;
+                self.reordering_rtt = Duration::ZERO;
+            }
+        }
+    }
+
+    pub(super) fn record_lost_batch(
+        &mut self,
+        now: Instant,
+        largest_lost_sent: Instant,
+        max_age: Duration,
+        lost: &[(u64, Instant, bool)],
+        triggered_congestion_event: bool,
+    ) {
+        while self
+            .recent_lost
+            .first_key_value()
+            .is_some_and(|(_, entry)| now.saturating_duration_since(entry.time_sent) > max_age)
+        {
+            if let Some((_, evicted)) = self.recent_lost.pop_first() {
+                if evicted.ack_eliciting && evicted.epoch == self.loss_epoch {
+                    self.spurious_epoch_remaining = None;
+                }
+            }
+        }
+
+        if triggered_congestion_event {
+            let ack_eliciting_count = lost.iter().filter(|x| x.2).count() as u64;
+            let is_new_recovery = self
+                .undo_recovery_start
+                .is_none_or(|recovery_start| largest_lost_sent > recovery_start);
+            if is_new_recovery {
+                self.loss_epoch = self.loss_epoch.wrapping_add(1);
+                self.undo_recovery_start = Some(now);
+                self.spurious_epoch_remaining = (ack_eliciting_count > 0
+                    && ack_eliciting_count <= MAX_RECENT_LOST as u64)
+                    .then_some(ack_eliciting_count);
+            } else if let Some(rem) = self.spurious_epoch_remaining.as_mut() {
+                let total = rem.saturating_add(ack_eliciting_count);
+                if total <= MAX_RECENT_LOST as u64 {
+                    *rem = total;
+                } else {
+                    self.spurious_epoch_remaining = None;
+                }
+            }
+        }
+
+        let epoch = self.loss_epoch;
+        for &(number, time_sent, ack_eliciting) in lost {
+            if self.recent_lost.len() >= MAX_RECENT_LOST && !self.recent_lost.contains_key(&number)
+            {
+                if let Some((_, evicted)) = self.recent_lost.pop_first() {
+                    if evicted.ack_eliciting && evicted.epoch == self.loss_epoch {
+                        self.spurious_epoch_remaining = None;
+                    }
+                }
+            }
+            self.recent_lost.insert(
+                number,
+                LostPacket {
+                    time_sent,
+                    epoch,
+                    ack_eliciting,
+                },
+            );
+        }
+    }
+
+    pub(super) fn check_spurious_acks(
+        &mut self,
+        now: Instant,
+        ack: &frame::Ack,
+        prev_largest_acked: Option<u64>,
+        configured_threshold: u32,
+    ) -> SpuriousAckOutcome {
+        let mut outcome = SpuriousAckOutcome::default();
+        if self
+            .recent_lost
+            .first_key_value()
+            .is_none_or(|(&first_pn, _)| first_pn > ack.largest)
+        {
+            return outcome;
+        }
+
+        let mut matched_pns = Vec::new();
+        for range in ack.iter() {
+            for (&pn, _) in self.recent_lost.range(range) {
+                matched_pns.push(pn);
+            }
+        }
+        if matched_pns.is_empty() {
+            return outcome;
+        }
+
+        let ref_largest = prev_largest_acked.unwrap_or(ack.largest).max(ack.largest);
+        for pn in matched_pns {
+            let Some(entry) = self.recent_lost.remove(&pn) else {
+                continue;
+            };
+            let gap = ref_largest.saturating_sub(pn);
+            let rtt = now.saturating_duration_since(entry.time_sent);
+            self.record_reordering(gap, rtt, configured_threshold, true);
+            outcome.count += 1;
+            outcome.max_rtt = Some(outcome.max_rtt.map_or(rtt, |m| m.max(rtt)));
+            if entry.ack_eliciting && entry.epoch == self.loss_epoch {
+                if let Some(rem) = self.spurious_epoch_remaining.as_mut() {
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        self.spurious_epoch_remaining = None;
+                        self.undo_recovery_start = None;
+                        outcome.undo_congestion = true;
+                    }
+                }
+            }
+        }
+
+        outcome
+    }
+}
+
+const MAX_ADAPTIVE_PACKET_THRESHOLD: u64 = 512;
+const MAX_RECENT_LOST: usize = 512;
+const REORDER_DECAY_MIN_PACKETS: u64 = 256;
+
+#[derive(Copy, Clone, Debug)]
+pub(super) struct LostPacket {
+    time_sent: Instant,
+    epoch: u64,
+    ack_eliciting: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub(super) struct SpuriousAckOutcome {
+    pub(super) count: u64,
+    pub(super) max_rtt: Option<Duration>,
+    pub(super) undo_congestion: bool,
 }
 
 impl Index<SpaceId> for [PacketSpace; 3] {
@@ -476,19 +722,53 @@ pub(super) struct Dedup {
     next: u64,
 }
 
-/// Inner bitfield type.
+/// Inner bitfield word count (`8 * 128 = 1024` bits).
 ///
-/// Because QUIC never reuses packet numbers, this only needs to be large enough to deal with
-/// packets that are reordered but still delivered in a timely manner.
-type Window = u128;
+/// Sized to tolerate asymmetric dual-path reordering of hundreds of packets in flight without
+/// falsely discarding delayed primary-path packets as duplicates.
+const WINDOW_WORDS: usize = 8;
+type Window = [u128; WINDOW_WORDS];
+
+/// Number of bits in `Dedup::window`.
+const BITFIELD_SIZE: u64 = (WINDOW_WORDS * 128) as u64;
 
 /// Number of packets tracked by `Dedup`.
-const WINDOW_SIZE: u64 = 1 + mem::size_of::<Window>() as u64 * 8;
+const WINDOW_SIZE: u64 = 1 + BITFIELD_SIZE;
+
+fn shl_window(words: &mut Window, shift: u64) {
+    if shift == 0 {
+        return;
+    }
+    if shift >= BITFIELD_SIZE {
+        *words = [0; WINDOW_WORDS];
+        return;
+    }
+    let word_shift = (shift / 128) as usize;
+    let bit_shift = (shift % 128) as u32;
+    for i in (0..WINDOW_WORDS).rev() {
+        if i < word_shift {
+            words[i] = 0;
+        } else if bit_shift == 0 {
+            words[i] = words[i - word_shift];
+        } else {
+            let hi = words[i - word_shift] << bit_shift;
+            let lo = if i > word_shift {
+                words[i - word_shift - 1] >> (128 - bit_shift)
+            } else {
+                0
+            };
+            words[i] = hi | lo;
+        }
+    }
+}
 
 impl Dedup {
     /// Construct an empty window positioned at the start.
     pub(super) fn new() -> Self {
-        Self { window: 0, next: 0 }
+        Self {
+            window: [0; WINDOW_WORDS],
+            next: 0,
+        }
     }
 
     /// Highest packet number authenticated.
@@ -502,18 +782,19 @@ impl Dedup {
     pub(super) fn insert(&mut self, packet: u64) -> bool {
         if let Some(diff) = packet.checked_sub(self.next) {
             // Right of window
-            self.window = ((self.window << 1) | 1)
-                .checked_shl(cmp::min(diff, u64::from(u32::MAX)) as u32)
-                .unwrap_or(0);
+            shl_window(&mut self.window, 1);
+            self.window[0] |= 1;
+            shl_window(&mut self.window, diff);
             self.next = packet + 1;
             false
         } else if self.highest() - packet < WINDOW_SIZE {
             // Within window
             if let Some(bit) = (self.highest() - packet).checked_sub(1) {
                 // < highest
-                let mask = 1 << bit;
-                let duplicate = self.window & mask != 0;
-                self.window |= mask;
+                let word = (bit / 128) as usize;
+                let mask = 1u128 << (bit % 128);
+                let duplicate = self.window[word] & mask != 0;
+                self.window[word] |= mask;
                 duplicate
             } else {
                 // == highest
@@ -531,7 +812,6 @@ impl Dedup {
     fn smallest_missing_in_interval(&self, lower_bound: u64, upper_bound: u64) -> Option<u64> {
         debug_assert!(lower_bound <= upper_bound);
         debug_assert!(upper_bound <= self.highest());
-        const BITFIELD_SIZE: u64 = (mem::size_of::<Window>() * 8) as u64;
 
         // Since we already know the packets at the boundaries have been received, we only need to
         // check those in between them (this removes the necessity of extra logic to deal with the
@@ -548,34 +828,45 @@ impl Dedup {
             return None;
         }
 
-        let end_offset_exclusive = self.highest().saturating_sub(lower_bound);
-
         // The range is clamped at the edge of the window, because any earlier packets are
         // considered to be received
-        let range_len = end_offset_exclusive
-            .saturating_sub(start_offset)
+        let end_offset_exclusive = self
+            .highest()
+            .saturating_sub(lower_bound)
             .min(BITFIELD_SIZE);
-        if range_len == 0 {
+        if end_offset_exclusive <= start_offset {
             return None;
         }
 
-        // Ensure the shift is within bounds (we already know start_offset < BITFIELD_SIZE,
-        // because of the early return)
-        let mask = if range_len == BITFIELD_SIZE {
-            u128::MAX
-        } else {
-            ((1u128 << range_len) - 1) << start_offset
-        };
-        let gaps = !self.window & mask;
-
-        let smallest_missing_offset = 128 - gaps.leading_zeros() as u64;
-        let smallest_missing_packet = self.highest() - smallest_missing_offset;
-
-        if smallest_missing_packet <= upper_bound {
-            Some(smallest_missing_packet)
-        } else {
-            None
+        let top_word = ((end_offset_exclusive - 1) / 128) as usize;
+        let bot_word = (start_offset / 128) as usize;
+        for w in (bot_word..=top_word).rev() {
+            let word_lo = if w == bot_word {
+                (start_offset % 128) as u32
+            } else {
+                0
+            };
+            let word_hi_excl = if w == top_word {
+                let rem = (end_offset_exclusive % 128) as u32;
+                if rem == 0 { 128 } else { rem }
+            } else {
+                128
+            };
+            let len = word_hi_excl - word_lo;
+            let mask = if len == 128 {
+                u128::MAX
+            } else {
+                ((1u128 << len) - 1) << word_lo
+            };
+            let gaps = !self.window[w] & mask;
+            if gaps != 0 {
+                let bit_in_word = 127 - u64::from(gaps.leading_zeros());
+                let bit = (w as u64) * 128 + bit_in_word;
+                let smallest_missing_packet = self.highest() - 1 - bit;
+                return (smallest_missing_packet <= upper_bound).then_some(smallest_missing_packet);
+            }
         }
+        None
     }
 
     /// Returns true if there are any missing packets between the provided interval
@@ -935,32 +1226,32 @@ mod test {
         let mut dedup = Dedup::new();
         assert!(!dedup.insert(0));
         assert_eq!(dedup.next, 1);
-        assert_eq!(dedup.window, 0b1);
+        assert_eq!(dedup.window[0], 0b1);
         assert!(dedup.insert(0));
         assert_eq!(dedup.next, 1);
-        assert_eq!(dedup.window, 0b1);
+        assert_eq!(dedup.window[0], 0b1);
         assert!(!dedup.insert(1));
         assert_eq!(dedup.next, 2);
-        assert_eq!(dedup.window, 0b11);
+        assert_eq!(dedup.window[0], 0b11);
         assert!(!dedup.insert(2));
         assert_eq!(dedup.next, 3);
-        assert_eq!(dedup.window, 0b111);
+        assert_eq!(dedup.window[0], 0b111);
         assert!(!dedup.insert(4));
         assert_eq!(dedup.next, 5);
-        assert_eq!(dedup.window, 0b11110);
+        assert_eq!(dedup.window[0], 0b11110);
         assert!(!dedup.insert(7));
         assert_eq!(dedup.next, 8);
-        assert_eq!(dedup.window, 0b1111_0100);
+        assert_eq!(dedup.window[0], 0b1111_0100);
         assert!(dedup.insert(4));
         assert!(!dedup.insert(3));
         assert_eq!(dedup.next, 8);
-        assert_eq!(dedup.window, 0b1111_1100);
+        assert_eq!(dedup.window[0], 0b1111_1100);
         assert!(!dedup.insert(6));
         assert_eq!(dedup.next, 8);
-        assert_eq!(dedup.window, 0b1111_1101);
+        assert_eq!(dedup.window[0], 0b1111_1101);
         assert!(!dedup.insert(5));
         assert_eq!(dedup.next, 8);
-        assert_eq!(dedup.window, 0b1111_1111);
+        assert_eq!(dedup.window[0], 0b1111_1111);
     }
 
     #[test]
@@ -980,10 +1271,10 @@ mod test {
         dedup.insert(2 * WINDOW_SIZE);
         assert!(dedup.insert(WINDOW_SIZE));
         assert_eq!(dedup.next, 2 * WINDOW_SIZE + 1);
-        assert_eq!(dedup.window, 0);
+        assert_eq!(dedup.window, [0; WINDOW_WORDS]);
         assert!(!dedup.insert(WINDOW_SIZE + 1));
         assert_eq!(dedup.next, 2 * WINDOW_SIZE + 1);
-        assert_eq!(dedup.window, 1 << (WINDOW_SIZE - 2));
+        assert_eq!(dedup.window[WINDOW_WORDS - 1], 1 << 127);
     }
 
     #[test]
@@ -1010,17 +1301,19 @@ mod test {
     #[test]
     fn dedup_outside_of_window_has_missing() {
         let mut dedup = Dedup::new();
+        let past_window = BITFIELD_SIZE + 12;
+        let jump_to = past_window + 20;
 
-        for i in 0..140 {
+        for i in 0..past_window {
             dedup.insert(i);
         }
 
         // 0 and 4 are outside of the window
         assert!(!dedup.missing_in_interval(0, 4));
-        dedup.insert(160);
+        dedup.insert(jump_to);
         assert!(!dedup.missing_in_interval(0, 4));
-        assert!(!dedup.missing_in_interval(0, 140));
-        assert!(dedup.missing_in_interval(0, 160));
+        assert!(!dedup.missing_in_interval(0, past_window));
+        assert!(dedup.missing_in_interval(0, jump_to));
     }
 
     #[test]
@@ -1044,12 +1337,27 @@ mod test {
         dedup.insert(170);
         dedup.insert(172);
         dedup.insert(300);
-        assert_eq!(dedup.smallest_missing_in_interval(170, 172), None);
+        assert_eq!(dedup.smallest_missing_in_interval(170, 172), Some(171));
+        assert_eq!(dedup.smallest_missing_in_interval(1, 300), Some(3));
 
-        dedup.insert(500);
-        assert_eq!(dedup.smallest_missing_in_interval(0, 500), Some(372));
+        let high = BITFIELD_SIZE + 372;
+        dedup.insert(high);
+        assert_eq!(dedup.smallest_missing_in_interval(170, 172), None);
+        assert_eq!(dedup.smallest_missing_in_interval(0, high), Some(372));
         assert_eq!(dedup.smallest_missing_in_interval(0, 373), Some(372));
         assert_eq!(dedup.smallest_missing_in_interval(0, 372), None);
+    }
+
+    #[test]
+    fn dedup_accepts_high_reordering_within_window() {
+        let mut dedup = Dedup::new();
+        assert!(!dedup.insert(0));
+        // A fast-path packet arrives 600 packet numbers ahead of slow-path packets in flight.
+        assert!(!dedup.insert(600));
+        for pn in 1..600 {
+            assert!(!dedup.insert(pn), "pn {pn} falsely marked duplicate");
+            assert!(dedup.insert(pn), "replay of pn {pn} not detected");
+        }
     }
 
     #[test]
@@ -1120,5 +1428,100 @@ mod test {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
         assert!(std::mem::size_of::<SentPacket>() <= 128);
+    }
+
+    fn encode_ack(range: std::ops::Range<u64>) -> frame::Ack {
+        let mut set = ArrayRangeSet::new();
+        set.insert(range);
+        let mut buf = Vec::new();
+        frame::Ack::encode(0, &set, None, &mut buf);
+        match frame::Iter::new(bytes::Bytes::from(buf))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+        {
+            frame::Frame::Ack(ack) => ack,
+            other => panic!("expected Ack frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spurious_ack_of_later_batch_in_same_recovery_does_not_undo_real_loss() {
+        let t0 = Instant::now();
+        let mut space = PacketSpace::new(t0);
+        let max_age = Duration::from_secs(2);
+
+        // Batch A (pn 10..=12, sent at t0 + 10 ms) is genuinely lost and triggers recovery at
+        // t0 + 50 ms.
+        let batch_a = [
+            (10, t0 + Duration::from_millis(10), true),
+            (11, t0 + Duration::from_millis(11), true),
+            (12, t0 + Duration::from_millis(12), true),
+        ];
+        space.record_lost_batch(
+            t0 + Duration::from_millis(50),
+            t0 + Duration::from_millis(12),
+            max_age,
+            &batch_a,
+            true,
+        );
+
+        // Batch B (pn 13..=15, sent at t0 + 20 ms <= recovery start t0 + 50 ms) is declared lost
+        // while still in the same recovery epoch.
+        let batch_b = [
+            (13, t0 + Duration::from_millis(18), true),
+            (14, t0 + Duration::from_millis(19), true),
+            (15, t0 + Duration::from_millis(20), true),
+        ];
+        space.record_lost_batch(
+            t0 + Duration::from_millis(55),
+            t0 + Duration::from_millis(20),
+            max_age,
+            &batch_b,
+            true,
+        );
+
+        // Batch B is acknowledged in full while Batch A remains unacknowledged: must NOT undo the
+        // congestion window reduction caused by Batch A.
+        let ack_b = encode_ack(13..16);
+        let out_b = space.check_spurious_acks(t0 + Duration::from_millis(65), &ack_b, Some(20), 3);
+        assert_eq!(out_b.count, 3);
+        assert!(
+            !out_b.undo_congestion,
+            "spurious ACK of Batch B must not undo real loss of Batch A in the same recovery"
+        );
+
+        // If Batch A also turns out to have been delayed rather than lost, all 6 packets of the
+        // recovery epoch are now accounted for and undo is permitted.
+        let ack_a = encode_ack(10..16);
+        let out_a = space.check_spurious_acks(t0 + Duration::from_millis(75), &ack_a, Some(20), 3);
+        assert_eq!(out_a.count, 3);
+        assert!(out_a.undo_congestion);
+
+        // Eviction poisoning check: Batch C (real loss) expires before Batch D (spurious in same
+        // recovery) is acknowledged; Batch D must still not trigger undo.
+        let t1 = t0 + Duration::from_secs(5);
+        space.record_lost_batch(
+            t1 + Duration::from_millis(50),
+            t1 + Duration::from_millis(10),
+            Duration::from_millis(100),
+            &[(30, t1 + Duration::from_millis(10), true)],
+            true,
+        );
+        space.record_lost_batch(
+            t1 + Duration::from_millis(200),
+            t1 + Duration::from_millis(20),
+            Duration::from_millis(100),
+            &[(31, t1 + Duration::from_millis(20), true)],
+            true,
+        );
+        let ack_d = encode_ack(31..32);
+        let out_d = space.check_spurious_acks(t1 + Duration::from_millis(210), &ack_d, Some(35), 3);
+        assert_eq!(out_d.count, 1);
+        assert!(
+            !out_d.undo_congestion,
+            "evicted unacknowledged packet in the same recovery must poison spurious undo"
+        );
     }
 }

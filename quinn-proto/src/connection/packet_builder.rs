@@ -7,7 +7,7 @@ use crate::{
     ConnectionId, Instant, TransportError, TransportErrorCode,
     connection::ConnectionSide,
     frame::{self, Close, FrameStruct},
-    packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+    packet::{FIXED_BIT, Header, InitialHeader, LongType, PartialEncode, SpaceId},
 };
 
 pub(super) struct PacketBuilder {
@@ -78,15 +78,17 @@ impl PacketBuilder {
             }
         }
 
-        let space = &mut conn.spaces[space_id];
         let exact_number = match space_id {
-            SpaceId::Data => conn.packet_number_filter.allocate(&mut conn.rng, space),
-            _ => space.get_tx_number(),
+            SpaceId::Data => conn
+                .packet_number_filter
+                .allocate(&mut conn.rng, &mut conn.spaces[space_id]),
+            _ => conn.spaces[space_id].get_tx_number(),
         };
 
         let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
 
-        let number = PacketNumber::new(exact_number, space.largest_acked_packet.unwrap_or(0));
+        let number = conn.encode_packet_number(space_id, exact_number);
+        let space = &mut conn.spaces[space_id];
         let header = match space_id {
             SpaceId::Data if space.crypto.is_some() => Header::Short {
                 dst_cid,
