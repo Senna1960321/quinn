@@ -71,6 +71,10 @@ pub trait Controller: Send + Sync {
         lost_bytes: u64,
     );
 
+    /// The most recent loss-triggered congestion event was proven spurious because every packet in
+    /// that loss batch was subsequently acknowledged.
+    fn on_spurious_congestion_event(&mut self) {}
+
     /// One packet was just lost
     ///
     /// `packet_number` identifies the packet only within `space`.

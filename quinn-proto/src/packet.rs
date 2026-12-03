@@ -702,6 +702,13 @@ impl PacketNumber {
         }
     }
 
+    pub(crate) fn new_wide(n: u64, largest_acked: u64) -> Self {
+        match Self::new(n, largest_acked) {
+            Self::U8(_) => Self::U16(n as u16),
+            other => other,
+        }
+    }
+
     pub(crate) fn len(self) -> usize {
         use PacketNumber::*;
         match self {

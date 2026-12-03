@@ -4855,3 +4855,402 @@ fn client_hello_scattered_after_retry() {
         Some(Event::Connected)
     );
 }
+
+struct ShapedLinkConfig {
+    rate_bytes_per_sec: u64,
+    primary_fwd_delay: Duration,
+    fast_fwd_delay: Duration,
+    return_delay: Duration,
+    /// When non-zero, every `fast_stride`-th client packet takes `fast_fwd_delay`.
+    fast_stride: u64,
+    /// When non-zero, every `drop_stride`-th client packet is dropped on the wire.
+    drop_stride: u64,
+}
+
+fn push_inbound_ordered(
+    inbound: &mut std::collections::VecDeque<(Instant, Option<EcnCodepoint>, BytesMut)>,
+    arrival: Instant,
+    ecn: Option<EcnCodepoint>,
+    data: BytesMut,
+) {
+    let pos = inbound.partition_point(|entry| entry.0 <= arrival);
+    inbound.insert(pos, (arrival, ecn, data));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transfer_over_shaped_link(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+    server_ch: ConnectionHandle,
+    stream: StreamId,
+    mut remaining_to_write: usize,
+    finish_stream: bool,
+    expected_total_read: usize,
+    read_so_far: &mut usize,
+    link: &ShapedLinkConfig,
+    tx_free_at: &mut Instant,
+    client_pkt_seq: &mut u64,
+) {
+    let chunk = vec![0xABu8; 32 * 1024];
+    let mut finished = false;
+    let mut steps = 0usize;
+
+    while *read_so_far < expected_total_read {
+        steps += 1;
+        assert!(
+            steps < 500_000,
+            "transfer stalled after {steps} steps (read {read_so_far}/{expected_total_read}, remaining_to_write {remaining_to_write})"
+        );
+
+        while remaining_to_write > 0 {
+            let to_write = remaining_to_write.min(chunk.len());
+            match pair
+                .client_send(client_ch, stream)
+                .write(&chunk[..to_write])
+            {
+                Ok(written) => remaining_to_write -= written,
+                Err(WriteError::Blocked) => break,
+                Err(e) => panic!("unexpected client write error: {e}"),
+            }
+        }
+        if remaining_to_write == 0 && finish_stream && !finished {
+            pair.client_send(client_ch, stream).finish().unwrap();
+            finished = true;
+        }
+
+        // Drive client and schedule outbound packets onto the shaped forward link.
+        pair.client.drive(pair.time, pair.server.addr);
+        for (packet, buffer) in pair.client.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            *client_pkt_seq += 1;
+            let serialize_ns =
+                (buffer.len() as u128 * 1_000_000_000) / link.rate_bytes_per_sec as u128;
+            *tx_free_at = (*tx_free_at).max(pair.time) + Duration::from_nanos(serialize_ns as u64);
+
+            if link.drop_stride > 0 && *client_pkt_seq % link.drop_stride == 0 {
+                continue;
+            }
+
+            let fwd_delay = if link.fast_stride > 0 && *client_pkt_seq % link.fast_stride == 0 {
+                link.fast_fwd_delay
+            } else {
+                link.primary_fwd_delay
+            };
+            push_inbound_ordered(
+                &mut pair.server.inbound,
+                *tx_free_at + fwd_delay,
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        // Drive server, drain readable stream data, and schedule return ACKs.
+        pair.server.drive(pair.time, pair.client.addr);
+        while let Some(ev) = pair.server_conn_mut(server_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("server connection lost: {reason}");
+            }
+        }
+        {
+            let mut recv = pair.server_recv(server_ch, stream);
+            if let Ok(mut chunks) = recv.read(true) {
+                while let Ok(Some(c)) = chunks.next(usize::MAX) {
+                    *read_so_far += c.bytes.len();
+                }
+                let _ = chunks.finalize();
+            };
+        }
+        pair.server.drive_outgoing(pair.time);
+        for (packet, buffer) in pair.server.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            push_inbound_ordered(
+                &mut pair.client.inbound,
+                pair.time + link.return_delay,
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        while let Some(ev) = pair.client_conn_mut(client_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("client connection lost: {reason}");
+            }
+        }
+
+        if *read_so_far >= expected_total_read {
+            break;
+        }
+
+        let next_t = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+            .expect("both endpoints idle before transfer completed");
+        pair.time = pair.time.max(next_t);
+    }
+}
+
+#[test]
+fn dual_path_reordering_bbr_sustains_bdp_and_avoids_spurious_loss() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+    transport.mtu_discovery_config(None);
+    let transport = Arc::new(transport);
+
+    let mut srv_cfg = server_config();
+    srv_cfg.transport = transport.clone();
+    let mut cli_cfg = client_config();
+    cli_cfg.transport_config(transport);
+
+    let mut pair = Pair::new(Default::default(), srv_cfg);
+    pair.latency = Duration::from_millis(26);
+    let (client_ch, server_ch) = pair.connect_with(cli_cfg);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+
+    // 4 MB/s bottleneck (~32 Mbit/s); 97% of packets take 51.575 ms RTT while every 32nd packet
+    // takes a 0.85 ms path (~60-100 packet reordering).
+    let link = ShapedLinkConfig {
+        rate_bytes_per_sec: 4_000_000,
+        primary_fwd_delay: Duration::from_micros(51_150),
+        fast_fwd_delay: Duration::from_micros(425),
+        return_delay: Duration::from_micros(425),
+        fast_stride: 32,
+        drop_stride: 0,
+    };
+
+    let start = pair.time;
+    let mut tx_free_at = pair.time;
+    let mut pkt_seq = 0u64;
+    let mut read_bytes = 0usize;
+
+    // Warm-up / adaptation half: 1.5 MiB
+    let half = 1536 * 1024;
+    transfer_over_shaped_link(
+        &mut pair,
+        client_ch,
+        server_ch,
+        stream,
+        half,
+        false,
+        half,
+        &mut read_bytes,
+        &link,
+        &mut tx_free_at,
+        &mut pkt_seq,
+    );
+    let lost_after_warmup = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+
+    // Steady-state half: another 1.5 MiB
+    transfer_over_shaped_link(
+        &mut pair,
+        client_ch,
+        server_ch,
+        stream,
+        half,
+        true,
+        2 * half,
+        &mut read_bytes,
+        &link,
+        &mut tx_free_at,
+        &mut pkt_seq,
+    );
+
+    let elapsed = pair.time - start;
+    let stats = pair.client_conn_mut(client_ch).stats();
+    let steady_state_losses = stats.path.lost_packets - lost_after_warmup;
+
+    assert_eq!(read_bytes, 2 * half);
+    assert_eq!(
+        steady_state_losses, 0,
+        "steady-state spurious packet losses must drop to 0 after reordering adaptation, got {steady_state_losses}"
+    );
+    // Primary BDP is 4 MB/s * 51.6 ms = ~206 KB; verify cwnd covers the primary BDP rather than
+    // collapsing to the 0.85 ms fast-path floor (~8 KB) or min_cwnd (~4.8 KB).
+    assert!(
+        stats.path.cwnd >= 150_000,
+        "BBR cwnd ({}) must remain sized for the ~52 ms primary path BDP",
+        stats.path.cwnd
+    );
+    assert!(
+        elapsed < Duration::from_millis(1600),
+        "3 MiB transfer at 4 MB/s took too long ({elapsed:?}), indicating throughput collapse"
+    );
+}
+
+#[test]
+fn dual_path_switch_to_short_path_converges_rtt_and_cwnd() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+    transport.mtu_discovery_config(None);
+    transport.enable_segmentation_offload(false);
+    let transport = Arc::new(transport);
+
+    let mut srv_cfg = server_config();
+    srv_cfg.transport = transport.clone();
+    let mut cli_cfg = client_config();
+    cli_cfg.transport_config(transport);
+
+    let mut pair = Pair::new(Default::default(), srv_cfg);
+    pair.latency = Duration::from_millis(26);
+    let (client_ch, server_ch) = pair.connect_with(cli_cfg);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+
+    let dual_link = ShapedLinkConfig {
+        rate_bytes_per_sec: 10_000_000,
+        primary_fwd_delay: Duration::from_micros(51_150),
+        fast_fwd_delay: Duration::from_micros(425),
+        return_delay: Duration::from_micros(425),
+        fast_stride: 32,
+        drop_stride: 0,
+    };
+
+    let mut tx_free_at = pair.time;
+    let mut pkt_seq = 0u64;
+    let mut read_bytes = 0usize;
+    let phase_bytes = 3 * 1024 * 1024;
+
+    transfer_over_shaped_link(
+        &mut pair,
+        client_ch,
+        server_ch,
+        stream,
+        phase_bytes,
+        false,
+        phase_bytes,
+        &mut read_bytes,
+        &dual_link,
+        &mut tx_free_at,
+        &mut pkt_seq,
+    );
+    let dual_cwnd = pair.client_conn_mut(client_ch).stats().path.cwnd;
+    let dual_rtt = pair.client_conn_mut(client_ch).rtt();
+    assert!(dual_cwnd >= 400_000, "dual_cwnd={dual_cwnd}");
+    assert!(
+        dual_rtt >= Duration::from_millis(35),
+        "dual_rtt={dual_rtt:?}"
+    );
+
+    pair.latency = Duration::from_micros(425);
+    pair.drive();
+    tx_free_at = pair.time;
+
+    let short_link = ShapedLinkConfig {
+        rate_bytes_per_sec: 10_000_000,
+        primary_fwd_delay: Duration::from_micros(425),
+        fast_fwd_delay: Duration::from_micros(425),
+        return_delay: Duration::from_micros(425),
+        fast_stride: 0,
+        drop_stride: 0,
+    };
+    let losses_before_switch = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+
+    transfer_over_shaped_link(
+        &mut pair,
+        client_ch,
+        server_ch,
+        stream,
+        phase_bytes,
+        true,
+        2 * phase_bytes,
+        &mut read_bytes,
+        &short_link,
+        &mut tx_free_at,
+        &mut pkt_seq,
+    );
+
+    let rtt_after = pair.client_conn_mut(client_ch).rtt();
+    let stats_after = pair.client_conn_mut(client_ch).stats();
+    // On the 10 MB/s bottleneck, BBR's 2 * MIN_BDP_RTT (2 ms) window (~50 KB with ack height)
+    // yields 0.85 ms propagation + ~5.15 ms serialization (~6.0 ms total, down from >50 ms).
+    assert!(
+        rtt_after < Duration::from_millis(8),
+        "connection smoothed RTT must converge to short path, got {rtt_after:?}"
+    );
+    assert!(
+        stats_after.path.cwnd < dual_cwnd / 4,
+        "BBR cwnd must converge down to short-path BDP without lingering bloat, got {} (was {dual_cwnd})",
+        stats_after.path.cwnd
+    );
+    assert_eq!(
+        stats_after.path.lost_packets - losses_before_switch,
+        0,
+        "no losses expected on lossless short path"
+    );
+}
+
+#[test]
+fn single_path_random_loss_recovers_promptly() {
+    let _guard = subscribe();
+    for use_bbr in [false, true] {
+        let mut transport = TransportConfig::default();
+        if use_bbr {
+            transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+        }
+        transport.mtu_discovery_config(None);
+        let transport = Arc::new(transport);
+
+        let mut srv_cfg = server_config();
+        srv_cfg.transport = transport.clone();
+        let mut cli_cfg = client_config();
+        cli_cfg.transport_config(transport);
+
+        let mut pair = Pair::new(Default::default(), srv_cfg);
+        pair.latency = Duration::from_millis(15);
+        let (client_ch, server_ch) = pair.connect_with(cli_cfg);
+        let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+
+        // Single 30 ms path at 4 MB/s with 2% deterministic packet loss (every 50th packet dropped)
+        // and zero reordering.
+        let link = ShapedLinkConfig {
+            rate_bytes_per_sec: 4_000_000,
+            primary_fwd_delay: Duration::from_millis(15),
+            fast_fwd_delay: Duration::from_millis(15),
+            return_delay: Duration::from_millis(15),
+            fast_stride: 0,
+            drop_stride: 50,
+        };
+
+        let start = pair.time;
+        let mut tx_free_at = pair.time;
+        let mut pkt_seq = 0u64;
+        let mut read_bytes = 0usize;
+        let total = 1024 * 1024;
+
+        transfer_over_shaped_link(
+            &mut pair,
+            client_ch,
+            server_ch,
+            stream,
+            total,
+            true,
+            total,
+            &mut read_bytes,
+            &link,
+            &mut tx_free_at,
+            &mut pkt_seq,
+        );
+
+        let elapsed = pair.time - start;
+        let stats = pair.client_conn_mut(client_ch).stats();
+        assert_eq!(read_bytes, total);
+        assert!(
+            stats.path.lost_packets >= 12,
+            "use_bbr={use_bbr}: expected real losses to be detected, got {}",
+            stats.path.lost_packets
+        );
+        let max_elapsed = if use_bbr {
+            Duration::from_millis(1000)
+        } else {
+            // Standard RFC 8312 CUBIC at 2% periodic loss and 30 ms RTT has a steady-state
+            // window of ~13 packets (~500 KB/s), taking ~2.5-3.2 s for 1 MiB.
+            Duration::from_millis(3600)
+        };
+        assert!(
+            elapsed < max_elapsed,
+            "use_bbr={use_bbr}: 1 MiB recovery under 2% single-path loss took too long ({elapsed:?}, limit {max_elapsed:?})"
+        );
+    }
+}

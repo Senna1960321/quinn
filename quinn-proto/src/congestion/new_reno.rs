@@ -5,6 +5,14 @@ use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory, SpaceId};
 use crate::Instant;
 use crate::connection::RttEstimator;
 
+#[derive(Debug, Copy, Clone)]
+struct UndoState {
+    window: u64,
+    ssthresh: u64,
+    recovery_start_time: Instant,
+    bytes_acked: u64,
+}
+
 /// A simple, standard congestion controller
 #[derive(Debug, Clone)]
 pub struct NewReno {
@@ -20,6 +28,7 @@ pub struct NewReno {
     recovery_start_time: Instant,
     /// Bytes which had been acked by the peer since leaving slow start
     bytes_acked: u64,
+    prior: Option<UndoState>,
 }
 
 impl NewReno {
@@ -32,6 +41,7 @@ impl NewReno {
             current_mtu: current_mtu as u64,
             config,
             bytes_acked: 0,
+            prior: None,
         }
     }
 
@@ -95,6 +105,17 @@ impl Controller for NewReno {
             return;
         }
 
+        self.prior = if _lost_bytes > 0 {
+            Some(UndoState {
+                window: self.window,
+                ssthresh: self.ssthresh,
+                recovery_start_time: self.recovery_start_time,
+                bytes_acked: self.bytes_acked,
+            })
+        } else {
+            None
+        };
+
         self.recovery_start_time = now;
         self.window = (self.window as f32 * self.config.loss_reduction_factor) as u64;
         self.window = self.window.max(self.minimum_window());
@@ -102,6 +123,17 @@ impl Controller for NewReno {
 
         if is_persistent_congestion {
             self.window = self.minimum_window();
+        }
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        if let Some(prior) = self.prior.take() {
+            if self.window < prior.window {
+                self.window = prior.window.max(self.minimum_window());
+                self.ssthresh = prior.ssthresh;
+                self.recovery_start_time = prior.recovery_start_time;
+                self.bytes_acked = prior.bytes_acked;
+            }
         }
     }
 

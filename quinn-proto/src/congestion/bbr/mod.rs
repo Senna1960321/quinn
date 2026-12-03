@@ -30,8 +30,6 @@ pub struct Bbr {
     acked_bytes: u64,
     mode: Mode,
     loss_state: LossState,
-    recovery_state: RecoveryState,
-    recovery_window: u64,
     is_at_full_bandwidth: bool,
     pacing_gain: f32,
     high_gain: f32,
@@ -49,13 +47,35 @@ pub struct Bbr {
     min_rtt_timestamp: Option<Instant>,
     /// The lowest RTT sample of the ACKs being processed.
     ack_min_rtt: Option<Duration>,
+    /// Packet-weighted EWMA RTT in the Data space, used to detect bimodal dual-path routing.
+    smoothed_rtt: Option<Duration>,
+    /// Windowed minimum RTT of packets acknowledged out of order behind faster packets, paired
+    /// with the timestamp when it was set.
+    reordered_min_rtt: Option<(Duration, Instant)>,
+    /// Lowest RTT among out-of-order packets in the ACK batch currently being processed.
+    ack_reordered_min_rtt: Option<Duration>,
+    /// Consecutive non-reordered Data packets acknowledged since the last out-of-order packet.
+    in_order_packets_since_reorder: u64,
+    /// Consecutive in-order Data packets whose RTT is less than half of `reordered_min_rtt`,
+    /// detecting an immediate route switch to a shorter path before pacing can overfill queues.
+    short_in_order_streak: u8,
+    /// Packets and timestamp since the most recent bimodal path sample (either a near-`min_rtt`
+    /// packet or an overtaken packet whose RTT is at least `4/3` of the in-order packet that
+    /// overtook it). Distinguishes asymmetric dual-path routing (even under shared bottleneck
+    /// queueing) from single-path bufferbloat with minor reordering.
+    fast_outlier_age: Option<(u64, Instant)>,
+    /// RTT of the most recent packet that advanced `max_acked_packet_number`, compared against
+    /// subsequently acknowledged overtaken packets so shared upstream queueing cancels out.
+    last_in_order_rtt: Option<Duration>,
     exiting_quiescence: bool,
     pacing_rate: u64,
     max_acked_packet_number: u64,
     max_sent_packet_number: u64,
-    end_recovery_at_packet_number: u64,
     cwnd: u64,
+    prior_cwnd: Option<(u64, Instant)>,
     current_round_trip_end_packet_number: u64,
+    round_start_acked: u64,
+    round_start_in_flight: u64,
     round_count: u64,
     bw_at_last_round: u64,
     round_wo_bw_gain: u64,
@@ -74,8 +94,6 @@ impl Bbr {
             acked_bytes: 0,
             mode: Mode::Startup,
             loss_state: Default::default(),
-            recovery_state: RecoveryState::NotInRecovery,
-            recovery_window: 0,
             is_at_full_bandwidth: false,
             pacing_gain: K_DEFAULT_HIGH_GAIN,
             high_gain: K_DEFAULT_HIGH_GAIN,
@@ -91,13 +109,22 @@ impl Bbr {
             min_rtt: Default::default(),
             min_rtt_timestamp: None,
             ack_min_rtt: None,
+            smoothed_rtt: None,
+            reordered_min_rtt: None,
+            ack_reordered_min_rtt: None,
+            in_order_packets_since_reorder: 0,
+            short_in_order_streak: 0,
+            fast_outlier_age: None,
+            last_in_order_rtt: None,
             exiting_quiescence: false,
             pacing_rate: 0,
             max_acked_packet_number: 0,
             max_sent_packet_number: 0,
-            end_recovery_at_packet_number: 0,
             cwnd: initial_window,
+            prior_cwnd: None,
             current_round_trip_end_packet_number: 0,
+            round_start_acked: 0,
+            round_start_in_flight: 0,
             round_count: 0,
             bw_at_last_round: 0,
             round_wo_bw_gain: 0,
@@ -129,42 +156,12 @@ impl Bbr {
         self.pacing_gain = K_PACING_GAIN[rand_index as usize];
     }
 
-    fn update_recovery_state(&mut self, is_round_start: bool) {
-        // Exit recovery when there are no losses for a round.
-        if self.loss_state.has_losses() {
-            self.end_recovery_at_packet_number = self.max_sent_packet_number;
-        }
-        match self.recovery_state {
-            // Enter conservation on the first loss.
-            RecoveryState::NotInRecovery if self.loss_state.has_losses() => {
-                self.recovery_state = RecoveryState::Conservation;
-                // This will cause the |recovery_window| to be set to the
-                // correct value in CalculateRecoveryWindow().
-                self.recovery_window = 0;
-                // Since the conservation phase is meant to be lasting for a whole
-                // round, extend the current round as if it were started right now.
-                self.current_round_trip_end_packet_number = self.max_sent_packet_number;
-            }
-            RecoveryState::Growth | RecoveryState::Conservation => {
-                if self.recovery_state == RecoveryState::Conservation && is_round_start {
-                    self.recovery_state = RecoveryState::Growth;
-                }
-                // Exit recovery if appropriate.
-                if !self.loss_state.has_losses()
-                    && self.max_acked_packet_number > self.end_recovery_at_packet_number
-                {
-                    self.recovery_state = RecoveryState::NotInRecovery;
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
         // In most cases, the cycle is advanced after an RTT passes.
+        let effective_rtt = self.effective_min_rtt();
         let mut should_advance_gain_cycling = self
             .last_cycle_start
-            .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
+            .map(|last_cycle_start| now.saturating_duration_since(last_cycle_start) > effective_rtt)
             .unwrap_or(false);
         // If the pacing gain is above 1.0, the connection is trying to probe the
         // bandwidth by increasing the number of bytes in flight to at least
@@ -262,9 +259,35 @@ impl Bbr {
         self.exiting_quiescence = false;
     }
 
+    /// Propagation RTT used to size the BDP target and gain cycles.
+    ///
+    /// On asymmetric dual-path routes where a small fraction of packets traverse a much shorter
+    /// path than the primary path, `min_rtt` tracks the fast outlier while most packets experience
+    /// the slower path's delay and arrive reordered. When active packet reordering is observed and
+    /// `smoothed_rtt` exceeds `DUAL_PATH_RTT_RATIO * min_rtt`, use the windowed minimum RTT of
+    /// overtaken packets (capped by `smoothed_rtt` so rare slow stragglers cannot inflate the
+    /// window, and cleared as soon as reordering stops or `smoothed_rtt` converges to a shorter
+    /// route).
+    fn effective_min_rtt(&self) -> Duration {
+        if self.fast_outlier_age.is_some() {
+            if let (Some((reordered_min, _)), Some(srtt)) =
+                (self.reordered_min_rtt, self.smoothed_rtt)
+            {
+                if srtt > DUAL_PATH_RTT_RATIO * self.min_rtt {
+                    return self.min_rtt.max(reordered_min.min(srtt));
+                }
+            }
+        }
+        self.min_rtt
+    }
+
+    fn bdp_rtt(&self) -> Duration {
+        self.effective_min_rtt().max(MIN_BDP_RTT)
+    }
+
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.max(MIN_BDP_RTT).as_micros() as u64 * bw;
+        let bdp = self.bdp_rtt().as_micros() as u64 * bw;
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -337,38 +360,6 @@ impl Bbr {
         }
     }
 
-    fn calculate_recovery_window(&mut self, bytes_acked: u64, bytes_lost: u64, in_flight: u64) {
-        if !self.recovery_state.in_recovery() {
-            return;
-        }
-        // Set up the initial recovery window.
-        if self.recovery_window == 0 {
-            self.recovery_window = self.min_cwnd.max(in_flight + bytes_acked);
-            return;
-        }
-
-        // Remove losses from the recovery window, while accounting for a potential
-        // integer underflow.
-        if self.recovery_window >= bytes_lost {
-            self.recovery_window -= bytes_lost;
-        } else {
-            // k_max_segment_size = current_mtu
-            self.recovery_window = self.current_mtu;
-        }
-        // In CONSERVATION mode, just subtracting losses is sufficient.  In GROWTH,
-        // release additional |bytes_acked| to achieve a slow-start-like behavior.
-        if self.recovery_state == RecoveryState::Growth {
-            self.recovery_window += bytes_acked;
-        }
-
-        // Sanity checks.  Ensure that we always allow to send at least an MSS or
-        // |bytes_acked| in response, whichever is larger.
-        self.recovery_window = self
-            .recovery_window
-            .max(in_flight + bytes_acked)
-            .max(self.min_cwnd);
-    }
-
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
     fn check_if_full_bw_reached(&mut self, app_limited: bool) {
         if app_limited {
@@ -384,9 +375,7 @@ impl Bbr {
         }
 
         self.round_wo_bw_gain += 1;
-        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
-            || (self.recovery_state.in_recovery())
-        {
+        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64 {
             self.is_at_full_bandwidth = true;
         }
     }
@@ -404,7 +393,7 @@ impl Controller for Bbr {
     fn on_ack(
         &mut self,
         now: Instant,
-        _sent: Instant,
+        sent: Instant,
         bytes: u64,
         pn: u64,
         space: SpaceId,
@@ -415,6 +404,83 @@ impl Controller for Bbr {
         self.acked_bytes += bytes;
         let sample = rtt.latest();
         self.ack_min_rtt = Some(self.ack_min_rtt.map_or(sample, |min| min.min(sample)));
+        if space == SpaceId::Data {
+            let pkt_rtt = if pn < self.max_acked_packet_number {
+                let raw = now.saturating_duration_since(sent);
+                if raw.is_zero() { sample } else { raw }
+            } else {
+                sample
+            };
+            self.smoothed_rtt = Some(match self.smoothed_rtt {
+                None => pkt_rtt,
+                Some(srtt) => (15 * srtt + pkt_rtt) / 16,
+            });
+            let current_min = if self.min_rtt.is_zero() {
+                pkt_rtt
+            } else {
+                self.min_rtt.min(pkt_rtt)
+            };
+            let is_reordered = pn + REORDER_GAP_MIN <= self.max_acked_packet_number;
+            let is_bimodal_reordered = is_reordered
+                && self
+                    .last_in_order_rtt
+                    .is_some_and(|in_order_rtt| pkt_rtt * 3 >= in_order_rtt * 4);
+            if (!current_min.is_zero() && pkt_rtt <= 2 * current_min) || is_bimodal_reordered {
+                self.fast_outlier_age = Some((0, now));
+            } else if let Some((count, ts)) = self.fast_outlier_age {
+                let next_count = count + 1;
+                let window_rtt = self
+                    .smoothed_rtt
+                    .unwrap_or(pkt_rtt)
+                    .max(self.reordered_min_rtt.map_or(Duration::ZERO, |(m, _)| m));
+                if next_count > FAST_OUTLIER_WINDOW_PACKETS
+                    || now.saturating_duration_since(ts) > 2 * window_rtt
+                {
+                    self.fast_outlier_age = None;
+                } else {
+                    self.fast_outlier_age = Some((next_count, ts));
+                }
+            }
+            if pn >= self.max_acked_packet_number {
+                self.last_in_order_rtt = Some(pkt_rtt);
+            }
+            if is_reordered {
+                if is_bimodal_reordered {
+                    self.ack_reordered_min_rtt = Some(
+                        self.ack_reordered_min_rtt
+                            .map_or(pkt_rtt, |min| min.min(pkt_rtt)),
+                    );
+                }
+                self.in_order_packets_since_reorder = 0;
+                self.short_in_order_streak = 0;
+            } else {
+                self.in_order_packets_since_reorder =
+                    self.in_order_packets_since_reorder.saturating_add(1);
+                if self
+                    .reordered_min_rtt
+                    .is_some_and(|(reordered_min, _)| pkt_rtt * 2 < reordered_min)
+                {
+                    self.short_in_order_streak = self.short_in_order_streak.saturating_add(1);
+                    if self.short_in_order_streak >= SHORT_ROUTE_STREAK_RESET {
+                        self.reordered_min_rtt = None;
+                        self.fast_outlier_age = None;
+                        self.smoothed_rtt = Some(pkt_rtt);
+                        self.short_in_order_streak = 0;
+                        let target = self
+                            .get_target_cwnd(self.cwnd_gain)
+                            .saturating_add(self.ack_aggregation.max_ack_height.get());
+                        self.cwnd = self.cwnd.min(target.max(self.min_cwnd));
+                    }
+                } else {
+                    self.short_in_order_streak = 0;
+                }
+                if self.in_order_packets_since_reorder >= REORDER_DECAY_PACKETS {
+                    self.reordered_min_rtt = None;
+                    self.fast_outlier_age = None;
+                    self.short_in_order_streak = 0;
+                }
+            }
+        }
     }
 
     fn on_end_acks(
@@ -432,12 +498,30 @@ impl Controller for Bbr {
             self.round_count,
             self.max_bandwidth.get_estimate(),
         );
+        if let Some(reordered_sample) = self.ack_reordered_min_rtt.take() {
+            let expired = self
+                .reordered_min_rtt
+                .is_some_and(|(_, stamp)| now.saturating_duration_since(stamp) > MIN_RTT_EXPIRY);
+            if expired
+                || self
+                    .reordered_min_rtt
+                    .is_none_or(|(min, _)| reordered_sample <= min)
+            {
+                self.reordered_min_rtt = Some((reordered_sample, now));
+            }
+        }
         // A sample over less than the minimum RTT is not a rate; the minimum includes these
         // ACKs' own RTT samples, so ACKs that lower it still take one.
-        let min_rtt = match self.ack_min_rtt {
+        let raw_min_rtt = match self.ack_min_rtt {
             Some(sample) if self.min_rtt.is_zero() => sample,
             Some(sample) => sample.min(self.min_rtt),
             None => self.min_rtt,
+        };
+        let effective_rtt = self.effective_min_rtt();
+        let sample_min_rtt = if effective_rtt > raw_min_rtt {
+            (effective_rtt * 7 / 8).max(raw_min_rtt)
+        } else {
+            raw_min_rtt
         };
         self.max_bandwidth.end_acks(
             self.round_count,
@@ -445,10 +529,10 @@ impl Controller for Bbr {
             in_flight,
             largest_packet_num_acked,
             space,
-            min_rtt,
+            sample_min_rtt,
         );
         if let Some(largest_acked_packet) = largest_packet_num_acked {
-            self.max_acked_packet_number = largest_acked_packet;
+            self.max_acked_packet_number = self.max_acked_packet_number.max(largest_acked_packet);
         }
 
         // The minimum RTT over a window of MIN_RTT_EXPIRY, as quiche keeps it: the lowest
@@ -465,16 +549,19 @@ impl Controller for Bbr {
         }
 
         let mut is_round_start = false;
-        if bytes_acked > 0 {
-            is_round_start =
-                self.max_acked_packet_number > self.current_round_trip_end_packet_number;
-            if is_round_start {
+        if bytes_acked > 0
+            && self.max_acked_packet_number > self.current_round_trip_end_packet_number
+        {
+            let pipe = self.round_start_in_flight.min(in_flight + bytes_acked);
+            if in_flight == 0 || self.acked_bytes.saturating_sub(self.round_start_acked) >= pipe / 2
+            {
+                is_round_start = true;
                 self.current_round_trip_end_packet_number = self.max_sent_packet_number;
+                self.round_start_acked = self.acked_bytes;
+                self.round_start_in_flight = in_flight;
                 self.round_count += 1;
             }
         }
-
-        self.update_recovery_state(is_round_start);
 
         if self.mode == Mode::ProbeBw {
             self.update_gain_cycle_phase(now, in_flight);
@@ -491,7 +578,6 @@ impl Controller for Bbr {
         // After the model is updated, recalculate the pacing rate and congestion window.
         self.calculate_pacing_rate();
         self.calculate_cwnd(bytes_acked, excess_acked);
-        self.calculate_recovery_window(bytes_acked, self.loss_state.lost_bytes, in_flight);
 
         self.prev_in_flight_count = in_flight;
         self.loss_state.reset();
@@ -499,12 +585,32 @@ impl Controller for Bbr {
 
     fn on_congestion_event(
         &mut self,
-        _now: Instant,
-        _sent: Instant,
-        _is_persistent_congestion: bool,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
         self.loss_state.lost_bytes += lost_bytes;
+        if is_persistent_congestion {
+            if self
+                .prior_cwnd
+                .is_none_or(|(_, recovery_start)| sent > recovery_start)
+            {
+                self.prior_cwnd = Some((self.cwnd, now));
+            }
+            self.cwnd = self.min_cwnd;
+        } else if self
+            .prior_cwnd
+            .is_some_and(|(_, recovery_start)| sent > recovery_start)
+        {
+            self.prior_cwnd = None;
+        }
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        if let Some((prior, _)) = self.prior_cwnd.take() {
+            self.cwnd = self.cwnd.max(prior);
+        }
     }
 
     fn on_packet_lost(
@@ -527,8 +633,6 @@ impl Controller for Bbr {
     fn window(&self) -> u64 {
         if self.mode == Mode::ProbeRtt {
             return self.get_probe_rtt_cwnd();
-        } else if self.recovery_state.in_recovery() && self.mode != Mode::Startup {
-            return self.cwnd.min(self.recovery_window);
         }
         self.cwnd
     }
@@ -639,24 +743,6 @@ enum Mode {
     ProbeRtt,
 }
 
-// Indicates how the congestion control limits the amount of bytes in flight.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum RecoveryState {
-    // Do not limit.
-    NotInRecovery,
-    // Allow an extra outstanding byte for each byte acknowledged.
-    Conservation,
-    // Allow two extra outstanding bytes for each byte acknowledged (slow
-    // start).
-    Growth,
-}
-
-impl RecoveryState {
-    pub(super) fn in_recovery(&self) -> bool {
-        !matches!(self, Self::NotInRecovery)
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 struct LossState {
     lost_bytes: u64,
@@ -705,6 +791,19 @@ const DRAIN_TO_TARGET: bool = true;
 /// kept every unshaped cell within 3% of the old estimator's. Paths of 2 ms or more are
 /// unchanged (measured, sail#11).
 const MIN_BDP_RTT: Duration = Duration::from_millis(2);
+/// Ratio `smoothed_rtt / min_rtt` above which active packet reordering engages dual-path BDP
+/// protection.
+const DUAL_PATH_RTT_RATIO: u32 = 4;
+/// Minimum out-of-order packet gap (`max_acked - pn`) treated as genuine path reordering.
+const REORDER_GAP_MIN: u64 = 3;
+/// Consecutive non-reordered Data packets after which `reordered_min_rtt` is cleared.
+const REORDER_DECAY_PACKETS: u64 = 256;
+/// Consecutive in-order packets below half of `reordered_min_rtt` that immediately clear dual-path
+/// BDP protection when routing switches to a short path.
+const SHORT_ROUTE_STREAK_RESET: u8 = 8;
+/// Maximum packet count since the last near-`min_rtt` sample (`pkt_rtt <= 2 * min_rtt`) for
+/// dual-path BDP protection to remain active.
+const FAST_OUTLIER_WINDOW_PACKETS: u64 = 256;
 
 #[cfg(test)]
 mod tests {
@@ -1019,6 +1118,276 @@ mod tests {
             bbr.window() >= bdp,
             "the window must cover the 150 ms path's BDP ({bdp}), got {}",
             bbr.window()
+        );
+    }
+
+    /// Simulates a paced flow over an asymmetric dual-path route where most packets traverse
+    /// `slow_rtt` and every `fast_stride`-th packet traverses `fast_rtt` (or pure `fast_rtt` when
+    /// `dual_path` is false). Events are processed in exact arrival-time order.
+    fn run_dual_path_transfer(
+        bbr: &mut Bbr,
+        rtt: &mut RttEstimator,
+        start: Instant,
+        pn: &mut u64,
+        packets: u64,
+        spacing: Duration,
+        slow_rtt: Duration,
+        fast_rtt: Duration,
+        fast_stride: u64,
+        inject_transient_loss: bool,
+    ) -> Instant {
+        let packet_size = 1200u64;
+        let mut pending_acks: std::collections::BTreeMap<(Instant, u64), (Instant, Duration)> =
+            std::collections::BTreeMap::new();
+        let mut in_flight = 0u64;
+        let mut largest_acked: Option<u64> = (*pn > 0).then_some(bbr.max_acked_packet_number);
+        let mut now = start;
+
+        let flush_acks_until =
+            |until: Instant,
+             bbr: &mut Bbr,
+             rtt: &mut RttEstimator,
+             pending: &mut std::collections::BTreeMap<(Instant, u64), (Instant, Duration)>,
+             in_flight: &mut u64,
+             largest_acked: &mut Option<u64>| {
+                while let Some((&(ack_at, acked_pn), &(sent_at, sample_rtt))) =
+                    pending.first_key_value()
+                {
+                    if ack_at > until {
+                        break;
+                    }
+                    pending.pop_first();
+                    *in_flight = in_flight.saturating_sub(packet_size);
+                    rtt.update(Duration::ZERO, sample_rtt);
+                    *largest_acked = Some(largest_acked.map_or(acked_pn, |l| l.max(acked_pn)));
+                    bbr.on_ack(
+                        ack_at,
+                        sent_at,
+                        packet_size,
+                        acked_pn,
+                        SpaceId::Data,
+                        false,
+                        rtt,
+                    );
+                    bbr.on_end_acks(ack_at, *in_flight, false, *largest_acked, SpaceId::Data);
+                }
+            };
+
+        for idx in 0..packets {
+            let send_at = start + spacing * idx as u32;
+            flush_acks_until(
+                send_at,
+                bbr,
+                rtt,
+                &mut pending_acks,
+                &mut in_flight,
+                &mut largest_acked,
+            );
+            now = send_at;
+            let cur_pn = *pn;
+            *pn += 1;
+            bbr.on_sent(send_at, packet_size, cur_pn);
+            bbr.on_packet_sent(send_at, packet_size as u16, cur_pn, SpaceId::Data);
+            in_flight += packet_size;
+
+            if inject_transient_loss && idx > 0 && idx % 500 == 0 {
+                in_flight -= packet_size;
+                bbr.on_packet_lost(packet_size as u16, cur_pn, SpaceId::Data, send_at);
+                bbr.on_congestion_event(send_at, send_at, false, packet_size);
+                continue;
+            }
+
+            let path_rtt = if fast_stride > 0 && cur_pn % fast_stride == (fast_stride - 1) {
+                fast_rtt
+            } else {
+                slow_rtt
+            };
+            pending_acks.insert((send_at + path_rtt, cur_pn), (send_at, path_rtt));
+        }
+
+        if let Some((&(last_ack, _), _)) = pending_acks.last_key_value() {
+            flush_acks_until(
+                last_ack,
+                bbr,
+                rtt,
+                &mut pending_acks,
+                &mut in_flight,
+                &mut largest_acked,
+            );
+            now = last_ack;
+        }
+        now
+    }
+
+    #[test]
+    fn dual_path_reordering_preserves_bandwidth_and_bdp_window() {
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let slow_rtt = Duration::from_millis(52);
+        let fast_rtt = Duration::from_micros(850);
+        let mut rtt = RttEstimator::new(slow_rtt);
+        let mut pn = 0u64;
+
+        // 2.4 MB/s (1200 B every 500 us) over 52 ms primary + 0.85 ms every 32nd packet
+        // (~102-packet reordering gap), with occasional non-persistent losses injected.
+        let spacing = Duration::from_micros(500);
+        run_dual_path_transfer(
+            &mut bbr, &mut rtt, start, &mut pn, 4000, spacing, slow_rtt, fast_rtt, 32, true,
+        );
+
+        assert_eq!(
+            bbr.min_rtt, fast_rtt,
+            "fast-path packets must have updated raw min_rtt"
+        );
+        let bw = bbr.max_bandwidth.get_estimate();
+        assert!(
+            (2_100_000..=2_700_000).contains(&bw),
+            "BandwidthEstimation must sample the 2.4 MB/s primary path despite ~100-packet reordering, got {bw} B/s"
+        );
+        let primary_bdp = bw * slow_rtt.as_millis() as u64 / 1000;
+        assert!(
+            bbr.window() >= primary_bdp,
+            "BBR window ({}) must cover the 52 ms primary-path BDP ({primary_bdp}) rather than collapsing to fast min_rtt or Conservation",
+            bbr.window()
+        );
+    }
+
+    #[test]
+    fn route_switch_from_dual_path_to_short_path_shrinks_cwnd() {
+        let mut now = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let slow_rtt = Duration::from_millis(52);
+        let fast_rtt = Duration::from_micros(850);
+        let mut rtt = RttEstimator::new(slow_rtt);
+        let mut pn = 0u64;
+        let spacing = Duration::from_micros(500);
+
+        // Establish steady state on the 52 ms + 0.85 ms dual-path route.
+        now = run_dual_path_transfer(
+            &mut bbr, &mut rtt, now, &mut pn, 3000, spacing, slow_rtt, fast_rtt, 32, false,
+        );
+        let dual_path_cwnd = bbr.window();
+        assert!(
+            dual_path_cwnd >= 180_000,
+            "expected dual-path cwnd near 2 * BDP (~250 KB), got {dual_path_cwnd}"
+        );
+
+        // Permanently switch all traffic to the pure 0.85 ms short route (no reordering), well
+        // before the 10 s MIN_RTT_EXPIRY elapses.
+        run_dual_path_transfer(
+            &mut bbr, &mut rtt, now, &mut pn, 400, spacing, fast_rtt, fast_rtt, 0, false,
+        );
+
+        let srtt = bbr.smoothed_rtt.expect("smoothed_rtt populated");
+        assert!(
+            srtt < Duration::from_millis(2),
+            "smoothed_rtt must converge to short route, got {srtt:?}"
+        );
+        assert!(
+            bbr.window() < 30_000,
+            "cwnd must shrink promptly to short-path BDP without waiting 10 s, got {} (was {dual_path_cwnd})",
+            bbr.window()
+        );
+    }
+
+    #[test]
+    fn single_path_bufferbloat_with_minor_reordering_does_not_inflate_cwnd() {
+        let mut now = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let base_rtt = Duration::from_millis(20);
+        let bloated_rtt = Duration::from_millis(120);
+        let mut rtt = RttEstimator::new(base_rtt);
+        let mut pn = 0u64;
+        let spacing = Duration::from_micros(500); // 2.4 MB/s, base BDP = 48 KB
+
+        // Establish the 20 ms baseline and reach ProbeBw.
+        now = run_dual_path_transfer(
+            &mut bbr, &mut rtt, now, &mut pn, 1500, spacing, base_rtt, base_rtt, 0, false,
+        );
+        assert_eq!(bbr.min_rtt, base_rtt);
+        assert!(bbr.is_at_full_bandwidth);
+
+        // Standing queue grows RTT to 120 ms (> 4 * 20 ms) while Wi-Fi aggregation / ECMP
+        // introduces occasional 4-packet reordering, with no packets near the 20 ms baseline.
+        let packet_size = 1200u64;
+        let mut pending: std::collections::BTreeMap<(Instant, u64), (Instant, Duration)> =
+            std::collections::BTreeMap::new();
+        let mut in_flight = 0u64;
+        let mut largest_acked = Some(bbr.max_acked_packet_number);
+
+        for idx in 0..2000u64 {
+            let send_at = now + spacing * idx as u32;
+            while let Some((&(ack_at, acked_pn), &(sent_at, sample_rtt))) =
+                pending.first_key_value()
+            {
+                if ack_at > send_at {
+                    break;
+                }
+                pending.pop_first();
+                in_flight = in_flight.saturating_sub(packet_size);
+                rtt.update(Duration::ZERO, sample_rtt);
+                largest_acked = Some(largest_acked.map_or(acked_pn, |l| l.max(acked_pn)));
+                bbr.on_ack(
+                    ack_at,
+                    sent_at,
+                    packet_size,
+                    acked_pn,
+                    SpaceId::Data,
+                    false,
+                    &rtt,
+                );
+                bbr.on_end_acks(ack_at, in_flight, false, largest_acked, SpaceId::Data);
+            }
+            let cur_pn = pn;
+            pn += 1;
+            bbr.on_sent(send_at, packet_size, cur_pn);
+            bbr.on_packet_sent(send_at, packet_size as u16, cur_pn, SpaceId::Data);
+            in_flight += packet_size;
+
+            // Every 16th packet arrives 2.5 ms earlier in the bloated queue (117.5 ms vs 120 ms),
+            // overtaking 4-5 packets while still far above 2 * base_rtt (40 ms).
+            let path_rtt = if cur_pn % 16 == 15 {
+                Duration::from_micros(117_500)
+            } else {
+                bloated_rtt
+            };
+            pending.insert((send_at + path_rtt, cur_pn), (send_at, path_rtt));
+        }
+
+        while let Some(((ack_at, acked_pn), (sent_at, sample_rtt))) = pending.pop_first() {
+            in_flight = in_flight.saturating_sub(packet_size);
+            rtt.update(Duration::ZERO, sample_rtt);
+            largest_acked = Some(largest_acked.map_or(acked_pn, |l| l.max(acked_pn)));
+            bbr.on_ack(
+                ack_at,
+                sent_at,
+                packet_size,
+                acked_pn,
+                SpaceId::Data,
+                false,
+                &rtt,
+            );
+            bbr.on_end_acks(ack_at, in_flight, false, largest_acked, SpaceId::Data);
+        }
+
+        assert_eq!(bbr.min_rtt, base_rtt);
+        assert!(
+            bbr.smoothed_rtt.unwrap() >= Duration::from_millis(100),
+            "expected bloated smoothed_rtt, got {:?}",
+            bbr.smoothed_rtt
+        );
+        assert!(
+            bbr.fast_outlier_age.is_none(),
+            "fast_outlier_age must expire when all packets are queue-delayed"
+        );
+        let bw = bbr.max_bandwidth.get_estimate();
+        let base_bdp = bw * base_rtt.as_millis() as u64 / 1000;
+        let max_expected = 2 * base_bdp + bbr.ack_aggregation.max_ack_height.get() + 2 * 1200;
+        assert!(
+            bbr.window() <= max_expected,
+            "single-path bufferbloat with minor reordering must stay bounded by base BDP (window {}, max_expected {max_expected}, bloated 2*BDP {})",
+            bbr.window(),
+            2 * bw * bloated_rtt.as_millis() as u64 / 1000
         );
     }
 }

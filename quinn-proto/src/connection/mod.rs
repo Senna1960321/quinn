@@ -1447,6 +1447,7 @@ impl Connection {
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
         self.path.reset(now, &self.config);
+        self.spaces[SpaceId::Data].reset_reordering();
         self.datagrams().drop_oversized();
     }
 
@@ -1498,6 +1499,7 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        let prev_largest_acked = self.spaces[space].largest_acked_packet;
         let new_largest = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -1523,11 +1525,97 @@ impl Connection {
             }
         }
 
+        let spurious = if space == SpaceId::Data {
+            let outcome = self.spaces[space].check_spurious_acks(
+                now,
+                &ack,
+                prev_largest_acked,
+                self.config.packet_threshold,
+            );
+            if outcome.undo_congestion {
+                self.path.congestion.on_spurious_congestion_event();
+            }
+            outcome
+        } else {
+            Default::default()
+        };
+
         if newly_acked.is_empty() {
+            if let Some(spurious_rtt) = spurious.max_rtt {
+                self.path.rtt.update(Duration::ZERO, spurious_rtt);
+                self.set_loss_detection_timer(now);
+            }
             return Ok(());
         }
 
         let mut ack_eliciting_acked = false;
+        let mut max_reorder_gap = 0u64;
+        let mut newest_ooo_sent: Option<Instant> = None;
+        let mut in_order_count = 0u64;
+        for pn in newly_acked.elts() {
+            let info = &self.spaces[space].sent_packets[&pn];
+            ack_eliciting_acked |= info.ack_eliciting;
+            if let Some(prev_largest) = prev_largest_acked {
+                if pn < prev_largest {
+                    max_reorder_gap = max_reorder_gap.max(prev_largest - pn);
+                    if info.ack_eliciting {
+                        newest_ooo_sent =
+                            Some(newest_ooo_sent.map_or(info.time_sent, |t| t.max(info.time_sent)));
+                    }
+                    continue;
+                }
+            }
+            in_order_count += 1;
+        }
+
+        if new_largest && ack_eliciting_acked {
+            let ack_delay = if space != SpaceId::Data {
+                Duration::from_micros(0)
+            } else {
+                cmp::min(
+                    self.ack_frequency.peer_max_ack_delay,
+                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
+                )
+            };
+            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
+            self.path.rtt.update(ack_delay, rtt);
+            if self.path.first_packet_after_rtt_sample.is_none() {
+                self.path.first_packet_after_rtt_sample =
+                    Some((space, self.spaces[space].next_packet_number));
+            }
+        } else if space == SpaceId::Data {
+            if let Some(ooo_sent) = newest_ooo_sent {
+                // Out-of-order packets elicit immediate ACKs per RFC 9000 §13.2.1, so their
+                // elapsed time measures the slower path's RTT without receiver ACK delay.
+                let ooo_rtt = now.saturating_duration_since(ooo_sent);
+                self.path.rtt.update(Duration::ZERO, ooo_rtt);
+            } else if let Some(spurious_rtt) = spurious.max_rtt {
+                self.path.rtt.update(Duration::ZERO, spurious_rtt);
+            }
+        }
+
+        if space == SpaceId::Data {
+            if max_reorder_gap > 0 {
+                let ooo_rtt = newest_ooo_sent
+                    .map(|sent| now.saturating_duration_since(sent))
+                    .or(spurious.max_rtt)
+                    .unwrap_or_default();
+                self.spaces[space].record_reordering(
+                    max_reorder_gap,
+                    ooo_rtt,
+                    self.config.packet_threshold,
+                    false,
+                );
+            }
+            if in_order_count > 0 && max_reorder_gap == 0 && spurious.count == 0 {
+                self.spaces[space].on_in_order_acks(
+                    in_order_count,
+                    self.path.rtt.get(),
+                    self.config.packet_threshold,
+                );
+            }
+        }
+
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1538,7 +1626,6 @@ impl Connection {
                     // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
                     self.spaces[space].pending_acks.subtract_below(acked);
                 }
-                ack_eliciting_acked |= info.ack_eliciting;
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
@@ -1563,20 +1650,13 @@ impl Connection {
             space,
         );
 
-        if new_largest && ack_eliciting_acked {
-            let ack_delay = if space != SpaceId::Data {
-                Duration::from_micros(0)
-            } else {
-                cmp::min(
-                    self.ack_frequency.peer_max_ack_delay,
-                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
-                )
-            };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
-            if self.path.first_packet_after_rtt_sample.is_none() {
-                self.path.first_packet_after_rtt_sample =
-                    Some((space, self.spaces[space].next_packet_number));
+        if space == SpaceId::Data
+            && new_largest
+            && max_reorder_gap >= u64::from(self.config.packet_threshold)
+        {
+            if let Some(ooo_sent) = newest_ooo_sent {
+                let ooo_rtt = now.saturating_duration_since(ooo_sent);
+                self.path.rtt.update(Duration::ZERO, ooo_rtt);
             }
         }
 
@@ -1724,10 +1804,21 @@ impl Connection {
         let mut lost_mtu_probe = None;
         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
         let rtt = self.path.rtt.conservative();
-        let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
+        let base_delay = rtt.mul_f32(self.config.time_threshold);
+        let loss_delay = if self.spaces[pn_space].has_reordering() {
+            let var_delay = self.path.rtt.get() + 4 * self.path.rtt.var();
+            let reorder_delay = self.spaces[pn_space]
+                .reordering_rtt()
+                .mul_f32(self.config.time_threshold);
+            base_delay.max(var_delay).max(reorder_delay)
+        } else {
+            base_delay
+        }
+        .max(TIMER_GRANULARITY);
 
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-        let packet_threshold = self.config.packet_threshold as u64;
+        let packet_threshold =
+            self.spaces[pn_space].effective_packet_threshold(self.config.packet_threshold);
         let mut size_of_lost_packets = 0u64;
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
@@ -1803,8 +1894,16 @@ impl Connection {
                 lost_packets, size_of_lost_packets
             );
 
+            let mut lost_records = Vec::with_capacity(lost_packets.len());
             for &packet in &lost_packets {
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
+                if pn_space == SpaceId::Data {
+                    lost_records.push((
+                        packet,
+                        info.time_sent,
+                        info.ack_eliciting && info.size != 0,
+                    ));
+                }
                 self.path
                     .congestion
                     .on_packet_lost(info.size, packet, pn_space, now);
@@ -1834,6 +1933,19 @@ impl Connection {
 
             // Don't apply congestion penalty for lost ack-only packets
             let lost_ack_eliciting = old_bytes_in_flight != self.path.in_flight.bytes;
+            if pn_space == SpaceId::Data {
+                let max_age = self
+                    .pto(SpaceId::Data)
+                    .saturating_mul(4)
+                    .max(Duration::from_secs(1));
+                self.spaces[pn_space].record_lost_batch(
+                    now,
+                    largest_lost_sent,
+                    max_age,
+                    &lost_records,
+                    lost_ack_eliciting,
+                );
+            }
 
             if lost_ack_eliciting {
                 self.stats.path.congestion_events += 1;
@@ -3127,6 +3239,7 @@ impl Connection {
         let mut new_path = if remote.is_ipv4() && remote.ip() == self.path.remote.ip() {
             PathData::from_previous(remote, &self.path, self.path_counter, now)
         } else {
+            self.spaces[SpaceId::Data].reset_reordering();
             let peer_max_udp_payload_size =
                 u16::try_from(self.peer_params.max_udp_payload_size.into_inner())
                     .unwrap_or(u16::MAX);
@@ -3846,6 +3959,19 @@ impl Connection {
         self.path.current_mtu()
     }
 
+    pub(super) fn encode_packet_number(&self, space_id: SpaceId, pn: u64) -> PacketNumber {
+        let space = &self.spaces[space_id];
+        let base = space.packet_number_base();
+        if space_id == SpaceId::Data
+            && (space.has_reordering()
+                || self.path.congestion.window() >= 64 * u64::from(self.path.current_mtu()))
+        {
+            PacketNumber::new_wide(pn, base)
+        } else {
+            PacketNumber::new(pn, base)
+        }
+    }
+
     /// Size of non-frame data for a 1-RTT packet
     ///
     /// Quantifies space consumed by the QUIC header and AEAD tag. All other bytes in a packet are
@@ -3854,11 +3980,7 @@ impl Connection {
     /// latency and packet loss.
     fn predict_1rtt_overhead(&self, pn: Option<u64>) -> usize {
         let pn_len = match pn {
-            Some(pn) => PacketNumber::new(
-                pn,
-                self.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0),
-            )
-            .len(),
+            Some(pn) => self.encode_packet_number(SpaceId::Data, pn).len(),
             // Upper bound
             None => 4,
         };
