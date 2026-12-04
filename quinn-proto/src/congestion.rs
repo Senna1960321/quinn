@@ -27,6 +27,22 @@ pub trait Controller: Send + Sync {
     #[allow(unused_variables)]
     fn on_packet_sent(&mut self, now: Instant, bytes: u16, packet_number: u64, space: SpaceId) {}
 
+    /// Ack-eliciting `Data`-space packets starting at `first_packet_number` were buffered locally
+    /// on a non-writable socket and only reached the wire at `now`
+    ///
+    /// `other_in_flight` is the number of congestion-controlled bytes already in flight on the
+    /// path excluding that buffered batch, and `flushed_bytes` is the congestion-controlled size
+    /// of the buffered batch itself.
+    #[allow(unused_variables)]
+    fn on_packets_flushed(
+        &mut self,
+        now: Instant,
+        first_packet_number: u64,
+        other_in_flight: u64,
+        flushed_bytes: u64,
+    ) {
+    }
+
     /// Packet deliveries were confirmed
     ///
     /// `app_limited` indicates whether the connection was blocked on outgoing

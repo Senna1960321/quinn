@@ -1027,7 +1027,7 @@ pub(crate) struct State {
 
 impl State {
     fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
-        let now = self.runtime.now();
+        let mut now = self.runtime.now();
         let mut transmits = 0;
 
         let max_datagrams = max_transmit_segments(
@@ -1037,8 +1037,8 @@ impl State {
 
         loop {
             // Retry the last transmit, or get a new one.
-            let t = match self.buffered_transmit.take() {
-                Some(t) => t,
+            let (t, was_buffered) = match self.buffered_transmit.take() {
+                Some(t) => (t, true),
                 None => {
                     self.send_buffer.clear();
                     self.send_buffer.reserve(self.inner.current_mtu() as usize);
@@ -1054,7 +1054,7 @@ impl State {
                                     t.size.div_ceil(s) // round up
                                 }
                             };
-                            t
+                            (t, false)
                         }
                         None => {
                             // Nothing is left to send, and nothing is buffered for a retry:
@@ -1070,6 +1070,10 @@ impl State {
                 // Retry after a future wakeup
                 self.buffered_transmit = Some(t);
                 return Ok(false);
+            }
+
+            if was_buffered {
+                now = self.runtime.now();
             }
 
             let len = t.size;
@@ -1088,6 +1092,9 @@ impl State {
                 // transient failure.
                 self.buffered_transmit = Some(t);
                 continue;
+            }
+            if was_buffered {
+                self.inner.on_buffered_transmit_sent(now);
             }
 
             if transmits >= MAX_TRANSMIT_DATAGRAMS {

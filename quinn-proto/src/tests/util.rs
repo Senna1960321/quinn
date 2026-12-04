@@ -456,6 +456,77 @@ impl TestEndpoint {
         min_opt(self.timeout, next_inbound)
     }
 
+    pub(super) fn drive_outgoing_with_socket_stall(
+        &mut self,
+        now: Instant,
+        ch: ConnectionHandle,
+        buffered: &mut Option<(Instant, Transmit, Vec<u8>)>,
+        batch_count: &mut u64,
+        stalled_batches: &mut u64,
+        stall_every: u64,
+        stall_duration: Duration,
+    ) {
+        let buffer_size = self.endpoint.config().get_max_udp_payload_size() as usize;
+        let mut buf = Vec::with_capacity(buffer_size);
+
+        loop {
+            let mut endpoint_events: Vec<(ConnectionHandle, EndpointEvent)> = vec![];
+            {
+                let conn = self.connections.get_mut(&ch).unwrap();
+                if self.timeout.is_some_and(|x| x <= now) {
+                    self.timeout = None;
+                    conn.handle_timeout(now);
+                }
+
+                for (_, mut events) in self.conn_events.drain() {
+                    for event in events.drain(..) {
+                        conn.handle_event(event);
+                    }
+                }
+
+                while let Some(event) = conn.poll_endpoint_events() {
+                    endpoint_events.push((ch, event));
+                }
+
+                loop {
+                    if let Some((ready_at, _, _)) = buffered {
+                        if now < *ready_at {
+                            break;
+                        }
+                        let (_, t, raw) = buffered.take().unwrap();
+                        conn.on_buffered_transmit_sent(now);
+                        self.outbound.extend(split_transmit(t, &raw));
+                    }
+                    buf.clear();
+                    let Some(transmit) = conn.poll_transmit(now, MAX_DATAGRAMS, &mut buf) else {
+                        break;
+                    };
+                    *batch_count += 1;
+                    let raw = buf[..transmit.size].to_vec();
+                    if *batch_count % stall_every == 0 {
+                        *stalled_batches += 1;
+                        *buffered = Some((now + stall_duration, transmit, raw));
+                        break;
+                    }
+                    self.outbound.extend(split_transmit(transmit, &raw));
+                }
+                self.timeout = conn.poll_timeout();
+            }
+
+            if endpoint_events.is_empty() {
+                break;
+            }
+
+            for (ch_ev, event) in endpoint_events {
+                if let Some(event) = self.handle_event(ch_ev, event) {
+                    if let Some(conn) = self.connections.get_mut(&ch_ev) {
+                        conn.handle_event(event);
+                    }
+                }
+            }
+        }
+    }
+
     fn is_idle(&self) -> bool {
         self.connections.values().all(|x| x.is_idle())
     }

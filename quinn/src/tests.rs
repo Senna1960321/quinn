@@ -1865,3 +1865,163 @@ unsafe fn wake_by_ref_waker(data: *const ()) {
 unsafe fn drop_waker(data: *const ()) {
     drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
 }
+
+#[derive(Debug)]
+struct WouldBlockSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    send_calls: AtomicUsize,
+    blocked_until: Mutex<Option<Instant>>,
+}
+
+#[derive(Debug)]
+struct WouldBlockPoller {
+    socket: Arc<WouldBlockSocket>,
+    inner: Pin<Box<dyn UdpPoller>>,
+    delay: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl UdpPoller for WouldBlockPoller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        let blocked_until = *this.socket.blocked_until.lock().unwrap();
+        if let Some(deadline) = blocked_until {
+            if Instant::now() < deadline {
+                let timer = this
+                    .delay
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline.into())));
+                timer.as_mut().reset(deadline.into());
+                if Future::poll(timer.as_mut(), cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+            *this.socket.blocked_until.lock().unwrap() = None;
+            this.delay = None;
+        }
+        this.inner.as_mut().poll_writable(cx)
+    }
+}
+
+impl AsyncUdpSocket for WouldBlockSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        let inner = self.inner.clone().create_io_poller();
+        Box::pin(WouldBlockPoller {
+            socket: self,
+            inner,
+            delay: None,
+        })
+    }
+
+    fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+        let n = self.send_calls.fetch_add(1, Ordering::SeqCst);
+        if n > 2 && n % 3 == 0 {
+            *self.blocked_until.lock().unwrap() = Some(Instant::now() + Duration::from_millis(35));
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        self.inner.try_send(transmit)
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn max_receive_batch(&self) -> usize {
+        self.inner.max_receive_batch()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+#[tokio::test]
+async fn buffered_transmit_would_block_excludes_socket_wait_from_rtt_and_bbr() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(crate::congestion::BbrConfig::default()));
+    let transport = Arc::new(transport);
+
+    let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
+    let mut server_config =
+        crate::ServerConfig::with_single_cert(vec![factory.cert.cert.der().clone()], key).unwrap();
+    server_config.transport_config(transport.clone());
+    let server = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config),
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(factory.cert.cert.der().clone()).unwrap();
+    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    client_config.transport_config(transport);
+
+    let wrapped_socket = Arc::new(WouldBlockSocket {
+        inner: localhost_socket(),
+        send_calls: AtomicUsize::new(0),
+        blocked_until: Mutex::new(None),
+    });
+    let mut client = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        wrapped_socket.clone(),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    client.set_default_client_config(client_config);
+
+    let payload = vec![0x5Au8; 512 * 1024];
+    let expected_len = payload.len();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let mut recv = conn.accept_uni().await.unwrap();
+        let data = recv.read_to_end(expected_len + 1).await.unwrap();
+        assert_eq!(data.len(), expected_len);
+        conn
+    });
+
+    let client_conn = client
+        .connect(server_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut send = client_conn.open_uni().await.unwrap();
+    send.write_all(&payload).await.unwrap();
+    send.finish().unwrap();
+    let _ = send.stopped().await;
+
+    let server_conn = server_task.await.unwrap();
+    assert!(wrapped_socket.send_calls.load(Ordering::SeqCst) >= 10);
+    // Without `on_buffered_transmit_sent`, repeated 35 ms `WouldBlock` stalls push loopback
+    // smoothed RTT well past 15–20 ms; with timestamp refreshing, loopback wire RTT stays tiny.
+    assert!(
+        client_conn.rtt() < Duration::from_millis(15),
+        "loopback RTT must exclude 35 ms local WouldBlock waits, got {:?}",
+        client_conn.rtt()
+    );
+
+    client_conn.close(0u32.into(), b"done");
+    drop(server_conn);
+}

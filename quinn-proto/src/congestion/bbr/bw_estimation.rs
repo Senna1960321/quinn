@@ -82,6 +82,59 @@ impl BandwidthEstimation {
         });
     }
 
+    /// Re-anchors send records starting at `first_packet_number` when a batch buffered on a
+    /// non-writable local socket (`WouldBlock`) finally reaches the wire at `now`.
+    ///
+    /// If no other bytes were in flight on the wire (`other_in_flight == 0`), the pipe was idle
+    /// until `now`, so `first_sent_time` and `delivered_time` restart at `now`. Otherwise, the
+    /// local socket stall introduced a sender-side transmission gap behind `other_in_flight`, so
+    /// samples spanning that flight are marked `app_limited` per
+    /// draft-cheng-iccrg-delivery-rate-estimation §3.1.4 (`MarkConnectionAppLimited`).
+    pub(crate) fn on_packets_flushed(
+        &mut self,
+        now: Instant,
+        first_packet_number: u64,
+        other_in_flight: u64,
+        flushed_bytes: u64,
+    ) {
+        let start = self
+            .sent
+            .partition_point(|sent| sent.number < first_packet_number);
+        if start >= self.sent.len() {
+            return;
+        }
+        if other_in_flight == 0 {
+            self.idle = false;
+            self.first_sent_time = Some(now);
+            self.delivered_time = Some(now);
+        } else {
+            self.app_limited_until = self
+                .app_limited_until
+                .max((self.total_acked + other_in_flight + flushed_bytes).max(1));
+        }
+        let delivered = self.total_acked;
+        let delivered_time = self.delivered_time.unwrap_or(now);
+        let first_sent_time = self.first_sent_time.unwrap_or(now);
+        let app_limited = self.app_limited_until != 0;
+        for sent in self.sent.range_mut(start..) {
+            sent.time = sent.time.max(now);
+            sent.delivered = delivered;
+            sent.delivered_time = delivered_time.min(sent.time);
+            sent.first_sent_time = first_sent_time.min(sent.time);
+            sent.app_limited |= app_limited;
+        }
+    }
+
+    pub(crate) fn reset_max_filter(&mut self) {
+        self.max_filter.reset();
+    }
+
+    pub(crate) fn restore_max_filter(&mut self, round: u64, bandwidth: u64) {
+        if bandwidth > 0 && bandwidth > self.max_filter.get() {
+            self.max_filter.update_max(round, bandwidth);
+        }
+    }
+
     pub(crate) fn on_ack(&mut self, now: Instant, bytes: u64, number: u64, space: SpaceId) {
         self.total_acked += bytes;
         self.delivered_time = Some(now);

@@ -234,6 +234,9 @@ pub struct Connection {
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
+    /// Packet-number lower bounds of the most recent `poll_transmit` batch, used to refresh send
+    /// timestamps when local socket backpressure (`WouldBlock`) delays wire transmission.
+    last_transmit: Option<LastTransmit>,
 
     streams: StreamsState,
     /// Surplus remote CIDs for future use on new paths
@@ -348,6 +351,7 @@ impl Connection {
             pto_count: 0,
 
             app_limited: false,
+            last_transmit: None,
             receiving_ecn: false,
             total_authed_packets: 0,
 
@@ -468,11 +472,18 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        self.last_transmit = None;
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
         };
         self.tick_streams(now);
+        let first_pn = [
+            self.spaces[SpaceId::Initial].next_packet_number,
+            self.spaces[SpaceId::Handshake].next_packet_number,
+            self.spaces[SpaceId::Data].next_packet_number,
+        ];
+        let path_generation = self.path.generation();
 
         let mut num_datagrams = 0;
         // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
@@ -878,6 +889,11 @@ impl Connection {
                         buf,
                     );
                     self.stats.udp_tx.on_sent(1, buf.len());
+                    self.last_transmit = Some(LastTransmit {
+                        sent_at: now,
+                        path_generation,
+                        first_pn,
+                    });
                     return Some(Transmit {
                         destination: remote,
                         size: buf.len(),
@@ -1018,6 +1034,11 @@ impl Connection {
         self.path.total_sent = self.path.total_sent.saturating_add(buf.len() as u64);
 
         self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
+        self.last_transmit = Some(LastTransmit {
+            sent_at: now,
+            path_generation,
+            first_pn,
+        });
 
         Some(Transmit {
             destination: self.path.remote,
@@ -1033,6 +1054,72 @@ impl Connection {
             },
             src_ip: self.local_ip,
         })
+    }
+
+    /// Refresh packet send timestamps when a buffered [`Transmit`] was delayed by local socket
+    /// backpressure (`WouldBlock`) and only written to the socket at `now`.
+    ///
+    /// Excluding local socket wait time from packet send timestamps prevents local send-buffer
+    /// contention from inflating RTT samples, triggering premature PTOs, or undercounting BBR
+    /// delivery-rate estimates.
+    pub fn on_buffered_transmit_sent(&mut self, now: Instant) {
+        let Some(last) = self.last_transmit.take() else {
+            return;
+        };
+        if now <= last.sent_at {
+            return;
+        }
+
+        let current_gen = self.path.generation();
+        let mut any_updated = false;
+        let mut flushed_current_path_bytes = 0u64;
+        let mut flushed_data_ack_eliciting = false;
+
+        for space_id in SpaceId::iter() {
+            let first_pn = last.first_pn[space_id as usize];
+            let space = &mut self.spaces[space_id];
+            let mut space_ack_eliciting = false;
+            for (_, info) in space.sent_packets.range_mut(first_pn..) {
+                info.time_sent = info.time_sent.max(now);
+                any_updated = true;
+                if info.path_generation == current_gen {
+                    flushed_current_path_bytes += u64::from(info.size);
+                    if space_id == SpaceId::Data && info.size != 0 && info.ack_eliciting {
+                        flushed_data_ack_eliciting = true;
+                    }
+                }
+                if info.size != 0 && info.ack_eliciting {
+                    space_ack_eliciting = true;
+                }
+            }
+            if space_ack_eliciting {
+                space.time_of_last_ack_eliciting_packet = Some(
+                    space
+                        .time_of_last_ack_eliciting_packet
+                        .map_or(now, |t| t.max(now)),
+                );
+            }
+        }
+
+        if !any_updated {
+            return;
+        }
+
+        self.reset_keep_alive(now);
+        if last.path_generation == current_gen && flushed_data_ack_eliciting {
+            let other_in_flight = self
+                .path
+                .in_flight
+                .bytes
+                .saturating_sub(flushed_current_path_bytes);
+            self.path.congestion.on_packets_flushed(
+                now,
+                last.first_pn[SpaceId::Data as usize],
+                other_in_flight,
+                flushed_current_path_bytes,
+            );
+        }
+        self.set_loss_detection_timer(now);
     }
 
     /// Send PATH_CHALLENGE for a previous path if necessary
@@ -1855,7 +1942,10 @@ impl Connection {
                         match persistent_congestion_start {
                             // Two ACK-eliciting packets lost more than congestion_period apart, with no
                             // ACKed packets in between
-                            Some(start) if info.time_sent - start > congestion_period => {
+                            Some(start)
+                                if info.time_sent.saturating_duration_since(start)
+                                    > congestion_period =>
+                            {
                                 in_persistent_congestion = true;
                             }
                             // Persistent congestion must start after the first RTT sample
@@ -4134,6 +4224,13 @@ impl SideArgs {
             Self::Server { .. } => Side::Server,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct LastTransmit {
+    sent_at: Instant,
+    path_generation: u64,
+    first_pn: [u64; 3],
 }
 
 /// Reasons why a connection might be lost

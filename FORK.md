@@ -205,6 +205,43 @@ minor line (0.12) is a merge of that line, done when sail moves its
     under lossy or reordered paths as BBRv2/v3 do while still resetting to
     `min_cwnd` on RFC 9002 persistent congestion) (sail#87).
 
+- **BBR high-loss `min_cwnd` recovery and socket-backpressure timestamp
+  isolation** (`quinn`, `quinn-proto`): on high-RTT paths with 10–20%
+  random packet loss or shared UDP sockets experiencing transient
+  `WouldBlock` send backpressure, three interactions previously trapped
+  BBR in a low-rate fixed point:
+  - *Socket `WouldBlock` timestamp refreshing*: when `State::drive_transmit`
+    buffered a `Transmit` after `poll_writable` / `try_send` returned
+    `Pending` / `WouldBlock`, packet send records retained the earlier
+    `poll_transmit` timestamp rather than the instant the datagrams
+    actually entered the kernel socket. Local socket wait time inflated
+    RTT/PTO estimates and produced non-`app_limited` undercounted delivery
+    samples that rotated `BandwidthEstimation`'s 10-round max filter down.
+    `Connection::on_buffered_transmit_sent` and
+    `Controller::on_packets_flushed` now advance buffered packet send
+    timestamps and loss timers to the actual socket send time, restarting
+    the delivery-rate window if no earlier packets remained on the wire or
+    marking the sender-stalled flight `app_limited` per
+    draft-cheng-iccrg-delivery-rate-estimation §3.1.4.
+  - *Fast-retransmit minimum window and `ProbeBw` escape headroom*:
+    because `Connection::poll_transmit` blocks once `in_flight +
+    segment_size >= window`, `min_cwnd = 4 * current_mtu` permitted at
+    most 3 full-MTU packets in flight — never enough to emit
+    `packet_threshold = 3` higher packet numbers after a lost packet
+    without stalling for time-threshold or PTO recovery, while `ProbeBw`'s
+    `1.25x` gain phase kept `cwnd` clamped at `min_cwnd` with zero extra
+    probing packets. Raising `min_cwnd` to `8 * current_mtu` (7 full-MTU
+    packets in flight, 9.6 KB at 1200 B MTU) sustains the fast-retransmit
+    ACK clock, and `ProbeBw`'s `1.25x` phase lifts the window floor to
+    `10 * current_mtu` for one RTT (returning to `8 * current_mtu` in the
+    remaining 7 phases so narrow links stay bounded).
+  - *Persistent-congestion `Startup` reset*: on RFC 9002 persistent
+    congestion (`is_persistent_congestion == true`), `Bbr` now resets its
+    bandwidth filter and full-pipe state back into `Startup` (anchored at
+    `min_cwnd` rather than `init_cwnd`, and undoable via
+    `on_spurious_congestion_event`) instead of staying in `ProbeBw` with a
+    collapsed or stale pre-outage model (sail#90).
+
 ## Ahead of the release
 
 The latest full upstream merge is the `0.11.x` line's tip as of

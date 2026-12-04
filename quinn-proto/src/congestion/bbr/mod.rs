@@ -72,7 +72,8 @@ pub struct Bbr {
     max_acked_packet_number: u64,
     max_sent_packet_number: u64,
     cwnd: u64,
-    prior_cwnd: Option<(u64, Instant)>,
+    prior_recovery: Option<PriorRecovery>,
+    has_persistent_congestion_reset: bool,
     current_round_trip_end_packet_number: u64,
     round_start_acked: u64,
     round_start_in_flight: u64,
@@ -86,7 +87,8 @@ pub struct Bbr {
 impl Bbr {
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
-        let initial_window = config.initial_window;
+        let min_cwnd = calculate_min_window(current_mtu as u64);
+        let initial_window = config.initial_window.max(min_cwnd);
         Self {
             config,
             current_mtu: current_mtu as u64,
@@ -103,7 +105,7 @@ impl Bbr {
             last_cycle_start: None,
             current_cycle_offset: 0,
             init_cwnd: initial_window,
-            min_cwnd: calculate_min_window(current_mtu as u64),
+            min_cwnd,
             prev_in_flight_count: 0,
             exit_probe_rtt_at: None,
             min_rtt: Default::default(),
@@ -121,7 +123,8 @@ impl Bbr {
             max_acked_packet_number: 0,
             max_sent_packet_number: 0,
             cwnd: initial_window,
-            prior_cwnd: None,
+            prior_recovery: None,
+            has_persistent_congestion_reset: false,
             current_round_trip_end_packet_number: 0,
             round_start_acked: 0,
             round_start_in_flight: 0,
@@ -167,10 +170,14 @@ impl Bbr {
         // bandwidth by increasing the number of bytes in flight to at least
         // pacing_gain * BDP.  Make sure that it actually reaches the target, as
         // long as there are no losses suggesting that the buffers are not able to
-        // hold that much.
+        // hold that much. Cap at `cwnd - current_mtu` because `poll_transmit`
+        // blocks once `in_flight + segment_size >= window`.
+        let probe_target = self
+            .bdp_cwnd(self.pacing_gain)
+            .min(self.cwnd.saturating_sub(self.current_mtu));
         if self.pacing_gain > 1.0
             && !self.loss_state.has_losses()
-            && self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
+            && self.prev_in_flight_count < probe_target
         {
             should_advance_gain_cycling = false;
         }
@@ -285,13 +292,29 @@ impl Bbr {
         self.effective_min_rtt().max(MIN_BDP_RTT)
     }
 
-    fn get_target_cwnd(&self, gain: f32) -> u64 {
+    fn bdp_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
         let bdp = self.bdp_rtt().as_micros() as u64 * bw;
         let bdpf = bdp as f64;
-        let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
+        ((gain as f64 * bdpf) / 1_000_000f64) as u64
+    }
+
+    fn effective_min_cwnd(&self) -> u64 {
+        if self.mode == Mode::ProbeBw && self.pacing_gain > 1.0 {
+            ((self.min_cwnd as f64 * self.pacing_gain as f64).ceil() as u64)
+                .max(self.min_cwnd + 2 * self.current_mtu)
+        } else {
+            self.min_cwnd
+        }
+    }
+
+    fn get_target_cwnd(&self, gain: f32) -> u64 {
+        let cwnd = self.bdp_cwnd(gain);
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
+            if self.has_persistent_congestion_reset {
+                return self.min_cwnd;
+            }
             return self.init_cwnd;
         }
         cwnd.max(self.min_cwnd)
@@ -319,8 +342,14 @@ impl Bbr {
         // Pace at the rate of initial_window / RTT as soon as RTT measurements are
         // available.
         if self.pacing_rate == 0 && self.min_rtt.as_nanos() != 0 {
-            self.pacing_rate =
-                BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt).unwrap();
+            let seed_window = if self.has_persistent_congestion_reset {
+                self.min_cwnd
+            } else {
+                self.init_cwnd
+            };
+            self.pacing_rate = BandwidthEstimation::bw_from_delta(seed_window, self.min_rtt)
+                .unwrap()
+                .max(target_rate);
             return;
         }
 
@@ -334,7 +363,8 @@ impl Bbr {
         if self.mode == Mode::ProbeRtt {
             return;
         }
-        let mut target_window = self.get_target_cwnd(self.cwnd_gain);
+        let min_cwnd = self.effective_min_cwnd();
+        let mut target_window = self.get_target_cwnd(self.cwnd_gain).max(min_cwnd);
         if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
             target_window += self.ack_aggregation.max_ack_height.get();
@@ -348,15 +378,17 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd < target_window) || (self.acked_bytes < self.init_cwnd) {
+        } else if (self.cwnd < target_window)
+            || (!self.has_persistent_congestion_reset && self.acked_bytes < self.init_cwnd)
+        {
             // If the connection is not yet out of startup phase, do not decrease
             // the window.
             self.cwnd += bytes_acked;
         }
 
         // Enforce the limits on the congestion window.
-        if self.cwnd < self.min_cwnd {
-            self.cwnd = self.min_cwnd;
+        if self.cwnd < min_cwnd {
+            self.cwnd = min_cwnd;
         }
     }
 
@@ -388,6 +420,21 @@ impl Controller for Bbr {
 
     fn on_packet_sent(&mut self, now: Instant, _bytes: u16, packet_number: u64, space: SpaceId) {
         self.max_bandwidth.on_packet_sent(now, packet_number, space);
+    }
+
+    fn on_packets_flushed(
+        &mut self,
+        now: Instant,
+        first_packet_number: u64,
+        other_in_flight: u64,
+        flushed_bytes: u64,
+    ) {
+        self.max_bandwidth.on_packets_flushed(
+            now,
+            first_packet_number,
+            other_in_flight,
+            flushed_bytes,
+        );
     }
 
     fn on_ack(
@@ -593,23 +640,47 @@ impl Controller for Bbr {
         self.loss_state.lost_bytes += lost_bytes;
         if is_persistent_congestion {
             if self
-                .prior_cwnd
-                .is_none_or(|(_, recovery_start)| sent > recovery_start)
+                .prior_recovery
+                .is_none_or(|prior| sent > prior.recovery_start)
             {
-                self.prior_cwnd = Some((self.cwnd, now));
+                self.prior_recovery = Some(PriorRecovery {
+                    cwnd: self.cwnd,
+                    bw: self.max_bandwidth.get_estimate(),
+                    pacing_rate: self.pacing_rate,
+                    is_at_full_bandwidth: self.is_at_full_bandwidth,
+                    recovery_start: now,
+                });
             }
+            self.has_persistent_congestion_reset = true;
             self.cwnd = self.min_cwnd;
+            self.max_bandwidth.reset_max_filter();
+            self.ack_aggregation.max_ack_height.reset();
+            self.is_at_full_bandwidth = false;
+            self.bw_at_last_round = 0;
+            self.round_wo_bw_gain = 0;
+            self.pacing_rate = 0;
+            self.current_round_trip_end_packet_number = self.max_sent_packet_number;
+            self.round_start_acked = self.acked_bytes;
+            self.round_start_in_flight = self.min_cwnd;
+            self.enter_startup_mode();
         } else if self
-            .prior_cwnd
-            .is_some_and(|(_, recovery_start)| sent > recovery_start)
+            .prior_recovery
+            .is_some_and(|prior| sent > prior.recovery_start)
         {
-            self.prior_cwnd = None;
+            self.prior_recovery = None;
         }
     }
 
     fn on_spurious_congestion_event(&mut self) {
-        if let Some((prior, _)) = self.prior_cwnd.take() {
-            self.cwnd = self.cwnd.max(prior);
+        if let Some(prior) = self.prior_recovery.take() {
+            self.cwnd = self.cwnd.max(prior.cwnd);
+            self.max_bandwidth
+                .restore_max_filter(self.round_count, prior.bw);
+            self.pacing_rate = self.pacing_rate.max(prior.pacing_rate);
+            if prior.is_at_full_bandwidth && !self.is_at_full_bandwidth {
+                self.is_at_full_bandwidth = true;
+                self.enter_probe_bandwidth_mode(prior.recovery_start);
+            }
         }
     }
 
@@ -743,6 +814,15 @@ enum Mode {
     ProbeRtt,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PriorRecovery {
+    cwnd: u64,
+    bw: u64,
+    pacing_rate: u64,
+    is_at_full_bandwidth: bool,
+    recovery_start: Instant,
+}
+
 #[derive(Debug, Clone, Default)]
 struct LossState {
     lost_bytes: u64,
@@ -758,8 +838,19 @@ impl LossState {
     }
 }
 
+/// Minimum congestion window in MTU multiples.
+///
+/// `Connection::poll_transmit` checks `in_flight + segment_size >= window` before emitting a
+/// packet, so `4 * MTU` permitted at most 3 full-MTU packets in flight — too few to emit
+/// `packet_threshold = 3` higher packet numbers after a single packet loss without stalling for
+/// time-threshold or PTO recovery, creating a low-rate fixed point under 10–20% random loss.
+/// `8 * MTU` (7 full-MTU packets in flight, 9.6 KB at 1200 B MTU) keeps more than twice
+/// `packet_threshold` in flight so fast retransmit and the ACK clock remain self-sustaining while
+/// keeping narrow-link standing queues small.
+const MIN_WINDOW_PACKETS: u64 = 8;
+
 fn calculate_min_window(current_mtu: u64) -> u64 {
-    4 * current_mtu
+    MIN_WINDOW_PACKETS * current_mtu
 }
 
 // The gain used for the STARTUP, equal to 2/ln(2).
@@ -1388,6 +1479,430 @@ mod tests {
             "single-path bufferbloat with minor reordering must stay bounded by base BDP (window {}, max_expected {max_expected}, bloated 2*BDP {})",
             bbr.window(),
             2 * bw * bloated_rtt.as_millis() as u64 / 1000
+        );
+    }
+
+    #[test]
+    fn buffered_transmit_flush_preserves_bandwidth_estimate() {
+        let mut now = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let path_rtt = Duration::from_millis(52);
+        let mut rtt = RttEstimator::new(path_rtt);
+        let packet_size = 1200u64;
+        let spacing = Duration::from_micros(500); // 2.4 MB/s wire rate
+        let mut pn = 0u64;
+
+        // Phase 1: Idle-pipe bursts stalled 80 ms on a local socket before reaching the wire.
+        for _ in 0..15 {
+            let queued_at = now;
+            let first_pn = pn;
+            for _ in 0..16 {
+                bbr.on_sent(queued_at, packet_size, pn);
+                bbr.on_packet_sent(queued_at, packet_size as u16, pn, SpaceId::Data);
+                pn += 1;
+            }
+            let wire_at = queued_at + Duration::from_millis(80);
+            bbr.on_packets_flushed(wire_at, first_pn, 0, 16 * packet_size);
+
+            let mut ack_at = wire_at + path_rtt;
+            let mut in_flight = 16 * packet_size;
+            for acked in first_pn..pn {
+                in_flight -= packet_size;
+                let wire_sent = wire_at + spacing * (acked - first_pn) as u32;
+                rtt.update(Duration::ZERO, ack_at.saturating_duration_since(wire_sent));
+                bbr.on_ack(
+                    ack_at,
+                    wire_sent,
+                    packet_size,
+                    acked,
+                    SpaceId::Data,
+                    false,
+                    &rtt,
+                );
+                ack_at += spacing;
+            }
+            bbr.on_end_acks(ack_at, in_flight, false, Some(pn - 1), SpaceId::Data);
+            now = ack_at + Duration::from_millis(5);
+        }
+
+        let idle_stall_bw = bbr.max_bandwidth.get_estimate();
+        assert!(
+            idle_stall_bw >= 300_000,
+            "80 ms local socket stall on idle bursts must not pollute wire rate (~350 KB/s burst over 52 ms), got {idle_stall_bw} B/s"
+        );
+
+        // Phase 2: Establish a 2.4 MB/s estimate over clean RTTs, then run 25 rounds where every
+        // round sends a full-RTT 2.4 MB/s flight (130 packets = 65 ms > 52 ms RTT) followed by a
+        // 40 ms mid-flight local socket stall (`other_in_flight > 0`).
+        now = run_dual_path_transfer(
+            &mut bbr, &mut rtt, now, &mut pn, 400, spacing, path_rtt, path_rtt, 0, false,
+        );
+        let baseline_bw = bbr.max_bandwidth.get_estimate();
+        assert!(
+            (2_100_000..=2_700_000).contains(&baseline_bw),
+            "expected ~2.4 MB/s baseline before socket stalls, got {baseline_bw} B/s"
+        );
+
+        let mut pending: std::collections::BTreeMap<(Instant, u64), Instant> =
+            std::collections::BTreeMap::new();
+        let mut in_flight = 0u64;
+        let mut largest_acked = Some(bbr.max_acked_packet_number);
+        for round in 0..25 {
+            // Send 130 clean paced packets (`65 ms > 52 ms` RTT so non-app-limited windows rotate
+            // `MinMax` normally), then stall an 8-packet batch for 40 ms before wire flush.
+            for idx in 0..130u32 {
+                let send_at = now + spacing * idx;
+                while let Some((&(ack_at, acked_pn), &sent_at)) = pending.first_key_value() {
+                    if ack_at > send_at {
+                        break;
+                    }
+                    pending.pop_first();
+                    in_flight = in_flight.saturating_sub(packet_size);
+                    rtt.update(Duration::ZERO, path_rtt);
+                    largest_acked = Some(largest_acked.map_or(acked_pn, |l| l.max(acked_pn)));
+                    bbr.on_ack(
+                        ack_at,
+                        sent_at,
+                        packet_size,
+                        acked_pn,
+                        SpaceId::Data,
+                        false,
+                        &rtt,
+                    );
+                    bbr.on_end_acks(ack_at, in_flight, false, largest_acked, SpaceId::Data);
+                }
+                bbr.on_sent(send_at, packet_size, pn);
+                bbr.on_packet_sent(send_at, packet_size as u16, pn, SpaceId::Data);
+                in_flight += packet_size;
+                pending.insert((send_at + path_rtt, pn), send_at);
+                pn += 1;
+            }
+            let queued_at = now + spacing * 130;
+            let flushed_first = pn;
+            for _ in 0..8 {
+                bbr.on_sent(queued_at, packet_size, pn);
+                bbr.on_packet_sent(queued_at, packet_size as u16, pn, SpaceId::Data);
+                in_flight += packet_size;
+                pn += 1;
+            }
+            let wire_at = queued_at + Duration::from_millis(if round % 2 == 0 { 40 } else { 25 });
+            while let Some((&(ack_at, acked_pn), &sent_at)) = pending.first_key_value() {
+                if ack_at > wire_at {
+                    break;
+                }
+                pending.pop_first();
+                in_flight = in_flight.saturating_sub(packet_size);
+                rtt.update(Duration::ZERO, path_rtt);
+                largest_acked = Some(largest_acked.map_or(acked_pn, |l| l.max(acked_pn)));
+                bbr.on_ack(
+                    ack_at,
+                    sent_at,
+                    packet_size,
+                    acked_pn,
+                    SpaceId::Data,
+                    false,
+                    &rtt,
+                );
+                bbr.on_end_acks(ack_at, in_flight, false, largest_acked, SpaceId::Data);
+            }
+            let remaining_other = in_flight.saturating_sub(8 * packet_size);
+            bbr.on_packets_flushed(wire_at, flushed_first, remaining_other, 8 * packet_size);
+            for acked_pn in flushed_first..pn {
+                let wire_sent = wire_at + spacing * (acked_pn - flushed_first) as u32;
+                pending.insert((wire_sent + path_rtt, acked_pn), wire_sent);
+            }
+            now = wire_at + spacing * 8;
+        }
+        while let Some(((ack_at, acked_pn), sent_at)) = pending.pop_first() {
+            in_flight = in_flight.saturating_sub(packet_size);
+            rtt.update(Duration::ZERO, path_rtt);
+            largest_acked = Some(largest_acked.map_or(acked_pn, |l| l.max(acked_pn)));
+            bbr.on_ack(
+                ack_at,
+                sent_at,
+                packet_size,
+                acked_pn,
+                SpaceId::Data,
+                false,
+                &rtt,
+            );
+            bbr.on_end_acks(ack_at, in_flight, false, largest_acked, SpaceId::Data);
+        }
+
+        let bw = bbr.max_bandwidth.get_estimate();
+        assert!(
+            (2_000_000..=2_700_000).contains(&bw),
+            "mid-flight local socket stalls must not collapse 2.4 MB/s estimate over >20 rounds, got {bw} B/s"
+        );
+    }
+
+    #[test]
+    fn probebw_escapes_min_cwnd_lock_under_high_random_loss() {
+        let mut now = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let path_rtt = Duration::from_millis(52);
+        let mut rtt = RttEstimator::new(path_rtt);
+        rtt.update(Duration::ZERO, path_rtt);
+
+        // Force BBR directly into the worst-case low-rate ProbeBw state at `min_cwnd` with a
+        // collapsed bandwidth estimate (`20 KB/s` -> `2 * bw * 52 ms = 2,080 B < min_cwnd`).
+        bbr.min_rtt = path_rtt;
+        bbr.min_rtt_timestamp = Some(now);
+        bbr.is_at_full_bandwidth = true;
+        bbr.cwnd = bbr.min_cwnd;
+        bbr.max_bandwidth.reset_max_filter();
+        bbr.max_bandwidth.restore_max_filter(0, 20_000);
+        bbr.enter_probe_bandwidth_mode(now);
+
+        let packet_size = 1200u64;
+        let mut rng = Pcg32::seed_from_u64(0x5eed_1520);
+        let mut pn = 0u64;
+        let mut in_flight_pns: std::collections::BTreeMap<u64, Instant> =
+            std::collections::BTreeMap::new();
+        let mut ack_events: std::collections::BTreeMap<(Instant, u64), Instant> =
+            std::collections::BTreeMap::new();
+        let mut largest_acked: Option<u64> = None;
+        let end = now + Duration::from_millis(1600);
+
+        while now < end {
+            // Emit packets up to `in_flight + mtu < window`, matching `Connection::poll_transmit`.
+            while (in_flight_pns.len() as u64 + 1) * packet_size < bbr.window() {
+                let cur_pn = pn;
+                pn += 1;
+                bbr.on_sent(now, packet_size, cur_pn);
+                bbr.on_packet_sent(now, packet_size as u16, cur_pn, SpaceId::Data);
+                in_flight_pns.insert(cur_pn, now);
+                // 18% independent random packet loss on an otherwise uncongested 4 MB/s link.
+                if rng.random_range(0..100u32) >= 18 {
+                    let wire_delay =
+                        path_rtt + Duration::from_micros(300 * in_flight_pns.len() as u64);
+                    ack_events.insert((now + wire_delay, cur_pn), now);
+                }
+                now += Duration::from_micros(50);
+            }
+
+            // Advance to next ACK or loss/PTO timer.
+            let loss_delay = path_rtt.mul_f32(9.0 / 8.0);
+            let earliest_loss_timeout = in_flight_pns.iter().find_map(|(&p, &sent_at)| {
+                if largest_acked.is_some_and(|la| p < la) {
+                    Some(sent_at + loss_delay)
+                } else {
+                    None
+                }
+            });
+            let pto_timeout = in_flight_pns
+                .last_key_value()
+                .map(|(_, &sent_at)| sent_at + path_rtt * 2);
+            let next_ack = ack_events.first_key_value().map(|(&(t, _), _)| t);
+            let next_time = [next_ack, earliest_loss_timeout, pto_timeout]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(end);
+            now = now.max(next_time);
+
+            if let Some((&(ack_at, acked_pn), &sent_at)) = ack_events.first_key_value() {
+                if ack_at <= now {
+                    ack_events.pop_first();
+                    if in_flight_pns.remove(&acked_pn).is_some() {
+                        largest_acked = Some(largest_acked.map_or(acked_pn, |l| l.max(acked_pn)));
+                        rtt.update(Duration::ZERO, ack_at.saturating_duration_since(sent_at));
+                        bbr.on_ack(
+                            ack_at,
+                            sent_at,
+                            packet_size,
+                            acked_pn,
+                            SpaceId::Data,
+                            false,
+                            &rtt,
+                        );
+                        let in_flight_bytes = in_flight_pns.len() as u64 * packet_size;
+                        bbr.on_end_acks(
+                            ack_at,
+                            in_flight_bytes,
+                            false,
+                            largest_acked,
+                            SpaceId::Data,
+                        );
+                    }
+                }
+            }
+
+            if let Some(la) = largest_acked {
+                let lost: Vec<(u64, Instant)> = in_flight_pns
+                    .range(0..la)
+                    .filter_map(|(&p, &sent_at)| {
+                        (la >= p + 3 || now.saturating_duration_since(sent_at) >= loss_delay)
+                            .then_some((p, sent_at))
+                    })
+                    .collect();
+                if let Some(&(_, last_sent)) = lost.last() {
+                    let lost_bytes = lost.len() as u64 * packet_size;
+                    for &(p, _) in &lost {
+                        in_flight_pns.remove(&p);
+                        bbr.on_packet_lost(packet_size as u16, p, SpaceId::Data, now);
+                    }
+                    bbr.on_congestion_event(now, last_sent, false, lost_bytes);
+                }
+            }
+
+            // Tail PTO probe if all in-flight packets were lost.
+            if ack_events.is_empty() && !in_flight_pns.is_empty() {
+                let cur_pn = pn;
+                pn += 1;
+                bbr.on_sent(now, packet_size, cur_pn);
+                bbr.on_packet_sent(now, packet_size as u16, cur_pn, SpaceId::Data);
+                in_flight_pns.insert(cur_pn, now);
+                ack_events.insert((now + path_rtt, cur_pn), now);
+            }
+        }
+
+        assert!(
+            bbr.window() >= 120_000,
+            "ProbeBw must escape min_cwnd ({}) under 18% random loss at 52 ms RTT, got window={} (bw={} B/s)",
+            bbr.min_cwnd,
+            bbr.window(),
+            bbr.max_bandwidth.get_estimate()
+        );
+    }
+
+    #[test]
+    fn persistent_congestion_reenters_startup_and_undoes_spurious_reset() {
+        let mut now = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let path_rtt = Duration::from_millis(52);
+        let mut rtt = RttEstimator::new(path_rtt);
+        let mut pn = 0u64;
+        let spacing = Duration::from_micros(500); // 2.4 MB/s
+
+        now = run_dual_path_transfer(
+            &mut bbr, &mut rtt, now, &mut pn, 1500, spacing, path_rtt, path_rtt, 0, false,
+        );
+        assert_eq!(bbr.mode, Mode::ProbeBw);
+        assert!(bbr.is_at_full_bandwidth);
+        let steady_cwnd = bbr.window();
+        let steady_bw = bbr.max_bandwidth.get_estimate();
+        assert!(steady_cwnd >= 200_000);
+
+        // Spurious persistent congestion followed by undo restores prior state.
+        let loss_sent = now;
+        now += Duration::from_millis(400);
+        bbr.on_congestion_event(now, loss_sent, true, 10 * 1200);
+        assert_eq!(bbr.window(), bbr.min_cwnd);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert!(!bbr.is_at_full_bandwidth);
+        assert_eq!(bbr.max_bandwidth.get_estimate(), 0);
+
+        bbr.on_spurious_congestion_event();
+        assert_eq!(bbr.window(), steady_cwnd);
+        assert_eq!(bbr.max_bandwidth.get_estimate(), steady_bw);
+        assert_eq!(bbr.mode, Mode::ProbeBw);
+        assert!(bbr.is_at_full_bandwidth);
+
+        // Real persistent congestion resets to Startup and ramps back to full BDP.
+        let real_loss_sent = now + Duration::from_millis(10);
+        now += Duration::from_millis(450);
+        bbr.on_congestion_event(now, real_loss_sent, true, 10 * 1200);
+        assert_eq!(bbr.window(), bbr.min_cwnd);
+        assert_eq!(bbr.mode, Mode::Startup);
+
+        run_dual_path_transfer(
+            &mut bbr, &mut rtt, now, &mut pn, 600, spacing, path_rtt, path_rtt, 0, false,
+        );
+        assert!(
+            bbr.window() >= 180_000,
+            "Startup recovery after persistent congestion must rebuild BDP window, got {}",
+            bbr.window()
+        );
+    }
+
+    #[test]
+    fn narrow_bottleneck_500kbps_stays_bounded_after_persistent_congestion() {
+        let mut now = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let path_rtt = Duration::from_millis(52);
+        let mut rtt = RttEstimator::new(path_rtt);
+        let mut pn = 0u64;
+
+        // Seed at 2.4 MB/s, then switch to a 500 kbps (62,500 B/s -> 19.2 ms per 1200 B packet)
+        // physical bottleneck with persistent congestion.
+        now = run_dual_path_transfer(
+            &mut bbr,
+            &mut rtt,
+            now,
+            &mut pn,
+            1000,
+            Duration::from_micros(500),
+            path_rtt,
+            path_rtt,
+            0,
+            false,
+        );
+        let loss_sent = now + Duration::from_millis(5);
+        now += Duration::from_millis(500);
+        bbr.on_congestion_event(now, loss_sent, true, 20 * 1200);
+        assert_eq!(bbr.window(), 8 * 1200);
+
+        let narrow_spacing = Duration::from_micros(19_200); // 1200 B / 19.2 ms = 62,500 B/s
+        let mut max_observed_window = bbr.window();
+        let mut saw_cruise_floor = false;
+        let packet_size = 1200u64;
+        let mut pending: std::collections::BTreeMap<(Instant, u64), Instant> =
+            std::collections::BTreeMap::new();
+        let mut in_flight = 0u64;
+        let mut largest_acked = Some(bbr.max_acked_packet_number);
+
+        for idx in 0..220u32 {
+            let send_at = now + narrow_spacing * idx;
+            while let Some((&(ack_at, acked_pn), &sent_at)) = pending.first_key_value() {
+                if ack_at > send_at {
+                    break;
+                }
+                pending.pop_first();
+                in_flight = in_flight.saturating_sub(packet_size);
+                rtt.update(Duration::ZERO, path_rtt);
+                largest_acked = Some(largest_acked.map_or(acked_pn, |l| l.max(acked_pn)));
+                bbr.on_ack(
+                    ack_at,
+                    sent_at,
+                    packet_size,
+                    acked_pn,
+                    SpaceId::Data,
+                    false,
+                    &rtt,
+                );
+                bbr.on_end_acks(ack_at, in_flight, false, largest_acked, SpaceId::Data);
+                max_observed_window = max_observed_window.max(bbr.window());
+                if bbr.mode == Mode::ProbeBw && bbr.pacing_gain <= 1.0 && bbr.window() == 8 * 1200 {
+                    saw_cruise_floor = true;
+                }
+            }
+            if in_flight + packet_size < bbr.window() {
+                bbr.on_sent(send_at, packet_size, pn);
+                bbr.on_packet_sent(send_at, packet_size as u16, pn, SpaceId::Data);
+                in_flight += packet_size;
+                pending.insert((send_at + path_rtt, pn), send_at);
+                pn += 1;
+            }
+        }
+
+        let bw = bbr.max_bandwidth.get_estimate();
+        assert!(
+            bbr.is_at_full_bandwidth && bbr.mode == Mode::ProbeBw,
+            "BBR must exit Startup into ProbeBw on a 500 kbps bottleneck, got mode={:?}",
+            bbr.mode
+        );
+        assert!(
+            (55_000..=70_000).contains(&bw),
+            "expected ~62,500 B/s estimate on 500 kbps link, got {bw} B/s"
+        );
+        assert!(
+            max_observed_window <= 10 * 1200,
+            "window on 500 kbps bottleneck must never exceed 10 * MTU (12 KB), got {max_observed_window}"
+        );
+        assert!(
+            saw_cruise_floor,
+            "ProbeBw must return to 8 * MTU (9.6 KB) outside the 1.25x probe phase"
         );
     }
 }
