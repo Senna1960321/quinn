@@ -5254,3 +5254,480 @@ fn single_path_random_loss_recovers_promptly() {
         );
     }
 }
+
+#[test]
+fn bbr_high_random_loss_escapes_min_cwnd_and_sustains_throughput() {
+    use rand::{RngExt, SeedableRng};
+    use rand_pcg::Pcg32;
+
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+    transport.mtu_discovery_config(None);
+    let transport = Arc::new(transport);
+
+    let mut srv_cfg = server_config();
+    srv_cfg.transport = transport.clone();
+    let mut cli_cfg = client_config();
+    cli_cfg.transport_config(transport);
+
+    let mut pair = Pair::new(Default::default(), srv_cfg);
+    pair.latency = Duration::from_millis(26);
+    let (client_ch, server_ch) = pair.connect_with(cli_cfg);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+
+    // Phase 1: Establish BDP on a 52 ms RTT, 4 MB/s (~32 Mbit/s) link.
+    let clean_link = ShapedLinkConfig {
+        rate_bytes_per_sec: 4_000_000,
+        primary_fwd_delay: Duration::from_millis(26),
+        fast_fwd_delay: Duration::from_millis(26),
+        return_delay: Duration::from_millis(26),
+        fast_stride: 0,
+        drop_stride: 0,
+    };
+    let mut tx_free_at = pair.time;
+    let mut pkt_seq = 0u64;
+    let mut read_bytes = 0usize;
+    let warmup = 512 * 1024;
+    transfer_over_shaped_link(
+        &mut pair,
+        client_ch,
+        server_ch,
+        stream,
+        warmup,
+        false,
+        warmup,
+        &mut read_bytes,
+        &clean_link,
+        &mut tx_free_at,
+        &mut pkt_seq,
+    );
+
+    // Phase 2: Inject a 1500 ms total link blackout (> 3 * PTO, spanning multiple PTO backoffs) to
+    // force RFC 9002 persistent congestion (`cwnd = min_cwnd = 8 * MTU`), then recover into 15%
+    // random packet loss over the 52 ms path while transferring 1.5 MiB.
+    let recovery_bytes = 1536 * 1024;
+    let expected_total = warmup + recovery_bytes;
+    let mut remaining_to_write = recovery_bytes;
+    let mut finished = false;
+    let chunk = vec![0xCDu8; 32 * 1024];
+    let blackout_until = pair.time + Duration::from_millis(1500);
+    let recovery_start = blackout_until;
+    let mut rng = Pcg32::seed_from_u64(0x9a11_1055);
+    let mut min_cwnd_observed = u64::MAX;
+    let mut steps = 0usize;
+
+    while read_bytes < expected_total {
+        steps += 1;
+        assert!(
+            steps < 500_000,
+            "high-loss transfer stalled after {steps} steps (read {read_bytes}/{expected_total})"
+        );
+
+        while remaining_to_write > 0 {
+            let to_write = remaining_to_write.min(chunk.len());
+            match pair
+                .client_send(client_ch, stream)
+                .write(&chunk[..to_write])
+            {
+                Ok(written) => remaining_to_write -= written,
+                Err(WriteError::Blocked) => break,
+                Err(e) => panic!("unexpected client write error: {e}"),
+            }
+        }
+        if remaining_to_write == 0 && !finished {
+            pair.client_send(client_ch, stream).finish().unwrap();
+            finished = true;
+        }
+
+        pair.client.drive(pair.time, pair.server.addr);
+        min_cwnd_observed =
+            min_cwnd_observed.min(pair.client_conn_mut(client_ch).stats().path.cwnd);
+
+        for (packet, buffer) in pair.client.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            let serialize_ns = (buffer.len() as u128 * 1_000_000_000) / 4_000_000u128;
+            tx_free_at = tx_free_at.max(pair.time) + Duration::from_nanos(serialize_ns as u64);
+
+            // Drop 100% during the 1500 ms blackout, then 15% random loss afterwards.
+            if pair.time < blackout_until || rng.random_range(0..100u32) < 15 {
+                continue;
+            }
+            push_inbound_ordered(
+                &mut pair.server.inbound,
+                tx_free_at + Duration::from_millis(26),
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        pair.server.drive(pair.time, pair.client.addr);
+        while let Some(ev) = pair.server_conn_mut(server_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("server connection lost: {reason}");
+            }
+        }
+        {
+            let mut recv = pair.server_recv(server_ch, stream);
+            if let Ok(mut chunks) = recv.read(true) {
+                while let Ok(Some(c)) = chunks.next(usize::MAX) {
+                    read_bytes += c.bytes.len();
+                }
+                let _ = chunks.finalize();
+            };
+        }
+        pair.server.drive_outgoing(pair.time);
+        for (packet, buffer) in pair.server.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            push_inbound_ordered(
+                &mut pair.client.inbound,
+                pair.time + Duration::from_millis(26),
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        while let Some(ev) = pair.client_conn_mut(client_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("client connection lost: {reason}");
+            }
+        }
+        min_cwnd_observed =
+            min_cwnd_observed.min(pair.client_conn_mut(client_ch).stats().path.cwnd);
+
+        if read_bytes >= expected_total {
+            break;
+        }
+
+        let next_t = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+            .expect("both endpoints idle before high-loss transfer completed");
+        pair.time = pair.time.max(next_t);
+    }
+
+    let post_blackout_elapsed = pair.time.saturating_duration_since(recovery_start);
+    let final_cwnd = pair.client_conn_mut(client_ch).stats().path.cwnd;
+    assert!(
+        min_cwnd_observed <= 12_000,
+        "blackout must have reset BBR cwnd to min_cwnd (~9.6 KB), min_cwnd_observed={min_cwnd_observed}"
+    );
+    assert!(
+        final_cwnd >= 80_000,
+        "BBR must escape min_cwnd and sustain high window under 52 ms RTT + 15% loss, got final_cwnd={final_cwnd}"
+    );
+    // At the old 4 * MTU self-lock (< 0.74 Mbps), 1.5 MiB would take > 17 seconds; healthy
+    // recovery on a 4 MB/s link at 15% loss (including post-blackout PTO backoff) completes in
+    // well under 3.5 seconds (> 3.5 Mbps goodput).
+    assert!(
+        post_blackout_elapsed < Duration::from_millis(3500),
+        "1.5 MiB recovery under 52 ms RTT + 15% random loss took too long ({post_blackout_elapsed:?}), indicating min_cwnd lockup"
+    );
+}
+
+#[test]
+fn buffered_transmit_would_block_does_not_collapse_bbr_or_inflate_rtt() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+    transport.mtu_discovery_config(None);
+    let transport = Arc::new(transport);
+
+    let mut srv_cfg = server_config();
+    srv_cfg.transport = transport.clone();
+    let mut cli_cfg = client_config();
+    cli_cfg.transport_config(transport);
+
+    let mut pair = Pair::new(Default::default(), srv_cfg);
+    pair.latency = Duration::from_millis(26);
+    let (client_ch, server_ch) = pair.connect_with(cli_cfg);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+
+    let total = 2 * 1024 * 1024;
+    let mut remaining_to_write = total;
+    let mut read_bytes = 0usize;
+    let mut finished = false;
+    let chunk = vec![0xEFu8; 32 * 1024];
+    let mut tx_free_at = pair.time;
+    let mut buffered: Option<(Instant, Transmit, Vec<u8>)> = None;
+    let mut batch_count = 0u64;
+    let mut stalled_batches = 0u64;
+    let mut steps = 0usize;
+
+    while read_bytes < total {
+        steps += 1;
+        assert!(steps < 500_000, "buffered_transmit test stalled");
+
+        while remaining_to_write > 0 {
+            let to_write = remaining_to_write.min(chunk.len());
+            match pair
+                .client_send(client_ch, stream)
+                .write(&chunk[..to_write])
+            {
+                Ok(written) => remaining_to_write -= written,
+                Err(WriteError::Blocked) => break,
+                Err(e) => panic!("unexpected client write error: {e}"),
+            }
+        }
+        if remaining_to_write == 0 && !finished {
+            pair.client_send(client_ch, stream).finish().unwrap();
+            finished = true;
+        }
+
+        // Process client inbound packets and timers, then drive `poll_transmit` with periodic
+        // 45 ms local socket `WouldBlock` stalls (`buffered_transmit`).
+        pair.client.drive_incoming(pair.time, pair.server.addr);
+        pair.client.drive_outgoing_with_socket_stall(
+            pair.time,
+            client_ch,
+            &mut buffered,
+            &mut batch_count,
+            &mut stalled_batches,
+            5,
+            Duration::from_millis(45),
+        );
+
+        for (packet, buffer) in pair.client.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            let serialize_ns = (buffer.len() as u128 * 1_000_000_000) / 4_000_000u128;
+            tx_free_at = tx_free_at.max(pair.time) + Duration::from_nanos(serialize_ns as u64);
+            push_inbound_ordered(
+                &mut pair.server.inbound,
+                tx_free_at + Duration::from_millis(26),
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        pair.server.drive(pair.time, pair.client.addr);
+        while let Some(ev) = pair.server_conn_mut(server_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("server connection lost: {reason}");
+            }
+        }
+        {
+            let mut recv = pair.server_recv(server_ch, stream);
+            if let Ok(mut chunks) = recv.read(true) {
+                while let Ok(Some(c)) = chunks.next(usize::MAX) {
+                    read_bytes += c.bytes.len();
+                }
+                let _ = chunks.finalize();
+            };
+        }
+        pair.server.drive_outgoing(pair.time);
+        for (packet, buffer) in pair.server.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            push_inbound_ordered(
+                &mut pair.client.inbound,
+                pair.time + Duration::from_millis(26),
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        while let Some(ev) = pair.client_conn_mut(client_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("client connection lost: {reason}");
+            }
+        }
+
+        if read_bytes >= total {
+            break;
+        }
+
+        let client_timeout = pair
+            .client
+            .connections
+            .get_mut(&client_ch)
+            .unwrap()
+            .poll_timeout();
+        let client_inbound = pair.client.inbound.front().map(|x| x.0);
+        let stall_wakeup = buffered.as_ref().map(|(t, _, _)| *t);
+        let client_wake = min_opt(min_opt(client_timeout, client_inbound), stall_wakeup);
+        let next_t = min_opt(client_wake, pair.server.next_wakeup())
+            .expect("both endpoints idle before buffered_transmit transfer completed");
+        pair.time = pair.time.max(next_t);
+    }
+
+    let rtt = pair.client_conn_mut(client_ch).rtt();
+    let stats = pair.client_conn_mut(client_ch).stats();
+    assert!(
+        stalled_batches >= 20,
+        "expected repeated socket stalls, got {stalled_batches}"
+    );
+    assert!(
+        rtt < Duration::from_millis(68),
+        "local 45 ms socket stalls must not inflate smoothed wire RTT (~52 ms), got {rtt:?}"
+    );
+    assert!(
+        stats.path.cwnd >= 140_000,
+        "BBR cwnd ({}) must stay near the 4 MB/s * 52 ms BDP (~208 KB) despite local socket stalls",
+        stats.path.cwnd
+    );
+}
+
+#[test]
+fn bbr_narrow_500kbps_bottleneck_bounds_cwnd_and_queue() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+    transport.mtu_discovery_config(None);
+    transport.enable_segmentation_offload(false);
+    let transport = Arc::new(transport);
+
+    let mut srv_cfg = server_config();
+    srv_cfg.transport = transport.clone();
+    let mut cli_cfg = client_config();
+    cli_cfg.transport_config(transport);
+
+    let mut pair = Pair::new(Default::default(), srv_cfg);
+    pair.latency = Duration::from_millis(26);
+    let (client_ch, server_ch) = pair.connect_with(cli_cfg);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+
+    // Real 500 kbps (62,500 B/s) physical bottleneck with 52 ms base RTT and a finite 32 KB
+    // (~512 ms) tail-drop router buffer. Allow enough warmup bytes for `BbrConfig::default()`'s
+    // 200-packet `initial_window` to complete its 3 Startup rounds and Drain into ProbeBw.
+    let rate_bytes_per_sec = 62_500u128;
+    let max_queue_delay = Duration::from_millis(512);
+    let warmup = 640 * 1024;
+    let steady = 192 * 1024;
+    let total = warmup + steady;
+
+    let mut remaining_to_write = total;
+    let mut read_bytes = 0usize;
+    let mut finished = false;
+    let chunk = vec![0x7Au8; 16 * 1024];
+    let mut tx_free_at = pair.time;
+    let mut steady_start: Option<Instant> = None;
+    let mut steady_losses_start = 0u64;
+    let mut steady_max_cwnd = 0u64;
+    let mut steady_max_queue_delay = Duration::ZERO;
+    let mut steps = 0usize;
+
+    while read_bytes < total {
+        steps += 1;
+        assert!(
+            steps < 500_000,
+            "500 kbps bottleneck transfer stalled at {read_bytes}/{total}"
+        );
+
+        while remaining_to_write > 0 {
+            let to_write = remaining_to_write.min(chunk.len());
+            match pair
+                .client_send(client_ch, stream)
+                .write(&chunk[..to_write])
+            {
+                Ok(written) => remaining_to_write -= written,
+                Err(WriteError::Blocked) => break,
+                Err(e) => panic!("unexpected client write error: {e}"),
+            }
+        }
+        if remaining_to_write == 0 && !finished {
+            pair.client_send(client_ch, stream).finish().unwrap();
+            finished = true;
+        }
+
+        pair.client.drive(pair.time, pair.server.addr);
+        for (packet, buffer) in pair.client.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            let queued_delay = tx_free_at.saturating_duration_since(pair.time);
+            if queued_delay > max_queue_delay {
+                // Tail-drop when router buffer is full.
+                continue;
+            }
+            if steady_start.is_some() {
+                steady_max_queue_delay = steady_max_queue_delay.max(queued_delay);
+            }
+            let serialize_ns = (buffer.len() as u128 * 1_000_000_000) / rate_bytes_per_sec;
+            tx_free_at = tx_free_at.max(pair.time) + Duration::from_nanos(serialize_ns as u64);
+            push_inbound_ordered(
+                &mut pair.server.inbound,
+                tx_free_at + Duration::from_millis(26),
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        pair.server.drive(pair.time, pair.client.addr);
+        while let Some(ev) = pair.server_conn_mut(server_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("server connection lost: {reason}");
+            }
+        }
+        {
+            let mut recv = pair.server_recv(server_ch, stream);
+            if let Ok(mut chunks) = recv.read(true) {
+                while let Ok(Some(c)) = chunks.next(usize::MAX) {
+                    read_bytes += c.bytes.len();
+                }
+                let _ = chunks.finalize();
+            };
+        }
+        if steady_start.is_none() && read_bytes >= warmup {
+            steady_start = Some(pair.time);
+            steady_losses_start = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+        }
+
+        pair.server.drive_outgoing(pair.time);
+        for (packet, buffer) in pair.server.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            push_inbound_ordered(
+                &mut pair.client.inbound,
+                pair.time + Duration::from_millis(26),
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        while let Some(ev) = pair.client_conn_mut(client_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("client connection lost: {reason}");
+            }
+        }
+        if steady_start.is_some() {
+            steady_max_cwnd =
+                steady_max_cwnd.max(pair.client_conn_mut(client_ch).stats().path.cwnd);
+        }
+
+        if read_bytes >= total {
+            break;
+        }
+
+        let next_t = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+            .expect("both endpoints idle before 500 kbps transfer completed");
+        pair.time = pair.time.max(next_t);
+    }
+
+    let steady_elapsed = pair.time.saturating_duration_since(steady_start.unwrap());
+    let stats = pair.client_conn_mut(client_ch).stats();
+    let steady_losses = stats.path.lost_packets - steady_losses_start;
+
+    assert!(
+        steady_max_cwnd <= 15_000,
+        "steady-state BBR cwnd on 500 kbps bottleneck must stay bounded near 8–10 * MTU (9.6–12 KB), got {steady_max_cwnd}"
+    );
+    assert_eq!(
+        steady_losses, 0,
+        "steady-state 500 kbps flow must not overflow the 32 KB router queue, got {steady_losses} lost packets"
+    );
+    assert!(
+        steady_max_queue_delay < Duration::from_millis(250),
+        "steady-state router queue delay on 500 kbps link must stay bounded, got {steady_max_queue_delay:?}"
+    );
+    // 192 KiB at 500 kbps (62.5 KB/s) takes ~3.15 s raw; verify high link utilization (< 4.2 s).
+    assert!(
+        steady_elapsed < Duration::from_millis(4200),
+        "192 KiB over 500 kbps link took too long ({steady_elapsed:?})"
+    );
+}
