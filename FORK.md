@@ -246,8 +246,7 @@ minor line (0.12) is a merge of that line, done when sail moves its
 
 The latest full upstream merge is the `0.11.x` line's tip as of
 2026-10-22. The crates include the upstream fixes below beyond their
-releases on crates.io, with three later fixes selectively backported
-on 2026-11-04:
+releases on crates.io, with selected later fixes backported individually:
 
 - `quinn` is 0.11.12 and these fixes:
   - `bcd86796`, `handshake_data` is cancellation-safe: retrying it after
@@ -283,6 +282,11 @@ on 2026-11-04:
   - `77a51bdc` (backport), MTU probes wait for path validation, so they
     cannot bypass the anti-amplification limit on an unvalidated path
     during migration.
+  - `e388a7e6` (backport, 2026-12-07), a repeated `RESET_STREAM` with a
+    consistent final size consumes no receive credit a second time. Loss
+    recovery can repeat the frame after other streams have used its
+    returned credit without closing a valid connection for a flow-control
+    error (sail#95).
 - `quinn-udp` is 0.5.16 and `b86fc003` (`IPV6_V6ONLY` is queried only on
   IPv6 sockets), and one line of a test.
 
