@@ -161,25 +161,29 @@ impl Bbr {
         self.pacing_gain = K_PACING_GAIN[rand_index as usize];
     }
 
-    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
+    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64, app_limited: bool) {
         // In most cases, the cycle is advanced after an RTT passes.
         let effective_rtt = self.effective_min_rtt();
-        let mut should_advance_gain_cycling = self
+        let cycle_elapsed = self
             .last_cycle_start
-            .map(|last_cycle_start| now.saturating_duration_since(last_cycle_start) > effective_rtt)
-            .unwrap_or(false);
+            .map(|last_cycle_start| now.saturating_duration_since(last_cycle_start));
+        let mut should_advance_gain_cycling =
+            cycle_elapsed.is_some_and(|elapsed| elapsed > effective_rtt);
         // If the pacing gain is above 1.0, the connection is trying to probe the
         // bandwidth by increasing the number of bytes in flight to at least
         // pacing_gain * BDP.  Make sure that it actually reaches the target, as
         // long as there are no losses suggesting that the buffers are not able to
-        // hold that much. Cap at `cwnd - current_mtu` because `poll_transmit`
-        // blocks once `in_flight + segment_size >= window`.
+        // hold that much, and the sender is neither app-limited nor stalled past
+        // two RTTs without reaching `probe_target`. Cap at `cwnd - current_mtu`
+        // because `poll_transmit` blocks once `in_flight + segment_size >= window`.
         let probe_target = self
             .bdp_cwnd(self.pacing_gain)
             .min(self.cwnd.saturating_sub(self.current_mtu));
         if self.pacing_gain > 1.0
+            && !app_limited
             && !self.loss_state.has_losses()
             && self.prev_in_flight_count < probe_target
+            && cycle_elapsed.is_none_or(|elapsed| elapsed <= 2 * effective_rtt)
         {
             should_advance_gain_cycling = false;
         }
@@ -626,7 +630,7 @@ impl Controller for Bbr {
         }
 
         if self.mode == Mode::ProbeBw {
-            self.update_gain_cycle_phase(now, in_flight);
+            self.update_gain_cycle_phase(now, in_flight, app_limited);
         }
 
         if is_round_start && !self.is_at_full_bandwidth {
