@@ -287,6 +287,9 @@ releases on crates.io, with selected later fixes backported individually:
     recovery can repeat the frame after other streams have used its
     returned credit without closing a valid connection for a flow-control
     error (sail#95).
+  - `9d943fbb` (backport, with the shared packet-finalization helper from
+    `110a6d35`), a connection closed by its first Initial arms the close
+    timer and drains without waiting for the idle timeout (sail#96).
 - `quinn-udp` is 0.5.16 and `b86fc003` (`IPV6_V6ONLY` is queried only on
   IPv6 sockets), and one line of a test.
 

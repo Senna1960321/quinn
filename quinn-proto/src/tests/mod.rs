@@ -316,6 +316,51 @@ fn client_stateless_reset() {
     );
 }
 
+/// A close in the first Initial must drain the accepted connection even without an idle timeout.
+#[test]
+fn close_in_first_initial_drains_server_connection() {
+    check_close_in_first_initial_drains(None);
+}
+
+/// A finite idle timeout must not postpone the close timer or retain the endpoint's connection IDs.
+#[test]
+fn close_in_first_initial_drains_before_idle_timeout() {
+    check_close_in_first_initial_drains(Some(Duration::from_secs(60).try_into().unwrap()));
+}
+
+fn check_close_in_first_initial_drains(idle_timeout: Option<IdleTimeout>) {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    Arc::get_mut(&mut server_config.transport)
+        .unwrap()
+        .max_idle_timeout(idle_timeout);
+    let mut pair = Pair::new(Default::default(), server_config);
+    let client_ch = pair.begin_connect(client_config());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(42), Bytes::new());
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(
+        pair.server.known_connections(),
+        1,
+        "server should have accepted the client's Initial"
+    );
+
+    let close_deadline = pair
+        .server
+        .next_wakeup()
+        .expect("server should have its close timer armed");
+    assert!(
+        close_deadline < now + Duration::from_secs(60),
+        "the close timer must drain the connection before the idle timeout"
+    );
+    pair.time = close_deadline;
+    pair.drive_server();
+    assert_eq!(pair.server.known_connections(), 0);
+    assert_eq!(pair.server.known_cids(), 0);
+}
+
 /// Verify that stateless resets are rate-limited
 #[test]
 fn stateless_reset_limit() {
