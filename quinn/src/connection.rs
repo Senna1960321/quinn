@@ -312,7 +312,7 @@ impl Future for ConnectionDriver {
 ///
 /// [`Connection::close()`]: Connection::close
 #[derive(Debug, Clone)]
-pub struct Connection(ConnectionRef);
+pub struct Connection(pub(crate) ConnectionRef);
 
 impl Connection {
     /// Initiate a new outgoing unidirectional stream.

@@ -63,6 +63,15 @@ mod tracking {
                 purpose,
             }
         }
+
+        pub(crate) fn try_lock(&self, purpose: &'static str) -> Option<MutexGuard<'_, T>> {
+            let guard = self.inner.try_lock().ok()?;
+            Some(MutexGuard {
+                guard,
+                start_time: Instant::now(),
+                purpose,
+            })
+        }
     }
 
     pub(crate) struct MutexGuard<'a, T> {
@@ -137,6 +146,10 @@ mod non_tracking {
             MutexGuard {
                 guard: self.inner.lock().unwrap(),
             }
+        }
+
+        pub(crate) fn try_lock(&self, _purpose: &'static str) -> Option<MutexGuard<'_, T>> {
+            self.inner.try_lock().ok().map(|guard| MutexGuard { guard })
         }
     }
 

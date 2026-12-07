@@ -5731,3 +5731,164 @@ fn bbr_narrow_500kbps_bottleneck_bounds_cwnd_and_queue() {
         "192 KiB over 500 kbps link took too long ({steady_elapsed:?})"
     );
 }
+
+#[test]
+fn low_rtt_reordering_and_ecn_sustains_bbr_without_spurious_loss() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+    transport.mtu_discovery_config(None);
+    let transport = Arc::new(transport);
+
+    let mut srv_cfg = server_config();
+    srv_cfg.transport = transport.clone();
+    let mut cli_cfg = client_config();
+    cli_cfg.transport_config(transport);
+
+    let mut pair = Pair::new(Default::default(), srv_cfg);
+    pair.latency = Duration::from_micros(580); // 1.16 ms base RTT
+    let (client_ch, server_ch) = pair.connect_with(cli_cfg);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+
+    // 25 MB/s (200 Mbps) 1.16 ms link with a shallow switch queue (ECN CE marking above 48 KB =
+    // ~1.9 ms queue, tail-drop above 192 KB = ~7.7 ms queue) and ~3.13% packet reordering where
+    // every 32nd packet experiences 9 ms extra delay (> 4 * 1.16 ms = 4.64 ms).
+    let rate_bytes_per_sec = 25_000_000u128;
+    let ecn_mark_delay = Duration::from_micros(1920);
+    let tail_drop_delay = Duration::from_micros(7680);
+    let warmup = 1024 * 1024;
+    let steady = 2 * 1024 * 1024;
+    let total = warmup + steady;
+
+    let mut remaining_to_write = total;
+    let mut read_bytes = 0usize;
+    let mut finished = false;
+    let chunk = vec![0x5Cu8; 32 * 1024];
+    let mut tx_free_at = pair.time;
+    let mut pkt_seq = 0u64;
+    let mut steady_start: Option<Instant> = None;
+    let mut steady_losses_start = 0u64;
+    let mut ecn_marked = 0u64;
+    let mut steps = 0usize;
+
+    while read_bytes < total {
+        steps += 1;
+        assert!(
+            steps < 500_000,
+            "1.16 ms + 3.13% reordering + ECN transfer stalled at {read_bytes}/{total}"
+        );
+
+        while remaining_to_write > 0 {
+            let to_write = remaining_to_write.min(chunk.len());
+            match pair
+                .client_send(client_ch, stream)
+                .write(&chunk[..to_write])
+            {
+                Ok(written) => remaining_to_write -= written,
+                Err(WriteError::Blocked) => break,
+                Err(e) => panic!("unexpected client write error: {e}"),
+            }
+        }
+        if remaining_to_write == 0 && !finished {
+            pair.client_send(client_ch, stream).finish().unwrap();
+            finished = true;
+        }
+
+        pair.client.drive(pair.time, pair.server.addr);
+        for (packet, buffer) in pair.client.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            pkt_seq += 1;
+            let queued_delay = tx_free_at.saturating_duration_since(pair.time);
+            if queued_delay > tail_drop_delay {
+                continue;
+            }
+            let serialize_ns = (buffer.len() as u128 * 1_000_000_000) / rate_bytes_per_sec;
+            tx_free_at = tx_free_at.max(pair.time) + Duration::from_nanos(serialize_ns as u64);
+
+            let ecn = if queued_delay > ecn_mark_delay && packet.ecn.is_some() {
+                ecn_marked += 1;
+                Some(EcnCodepoint::Ce)
+            } else {
+                packet.ecn
+            };
+            let reorder_delay = if pkt_seq % 32 == 0 {
+                Duration::from_millis(9)
+            } else {
+                Duration::ZERO
+            };
+            push_inbound_ordered(
+                &mut pair.server.inbound,
+                tx_free_at + Duration::from_micros(580) + reorder_delay,
+                ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        pair.server.drive(pair.time, pair.client.addr);
+        while let Some(ev) = pair.server_conn_mut(server_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("server connection lost: {reason}");
+            }
+        }
+        {
+            let mut recv = pair.server_recv(server_ch, stream);
+            if let Ok(mut chunks) = recv.read(true) {
+                while let Ok(Some(c)) = chunks.next(usize::MAX) {
+                    read_bytes += c.bytes.len();
+                }
+                let _ = chunks.finalize();
+            };
+        }
+        if steady_start.is_none() && read_bytes >= warmup {
+            steady_start = Some(pair.time);
+            steady_losses_start = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+        }
+
+        pair.server.drive_outgoing(pair.time);
+        for (packet, buffer) in pair.server.outbound.drain(..) {
+            if buffer.len() > pair.mtu {
+                continue;
+            }
+            push_inbound_ordered(
+                &mut pair.client.inbound,
+                pair.time + Duration::from_micros(580),
+                packet.ecn,
+                buffer.as_ref().into(),
+            );
+        }
+
+        while let Some(ev) = pair.client_conn_mut(client_ch).poll() {
+            if let Event::ConnectionLost { reason } = ev {
+                panic!("client connection lost: {reason}");
+            }
+        }
+
+        if read_bytes >= total {
+            break;
+        }
+
+        let next_t = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+            .expect("both endpoints idle before low-RTT ECN transfer completed");
+        pair.time = pair.time.max(next_t);
+    }
+
+    let steady_elapsed = pair.time.saturating_duration_since(steady_start.unwrap());
+    let stats = pair.client_conn_mut(client_ch).stats();
+    let steady_losses = stats.path.lost_packets - steady_losses_start;
+
+    assert!(pair.client_conn_mut(client_ch).using_ecn());
+    assert!(
+        ecn_marked > 0 || stats.path.lost_packets == 0,
+        "link either stayed below ECN queue threshold via pacing or handled ECN cleanly"
+    );
+    assert_eq!(
+        steady_losses, 0,
+        "1.16 ms + 3.13% reordering + shallow ECN queue must incur 0 steady-state losses, got {steady_losses}"
+    );
+    assert!(
+        steady_elapsed < Duration::from_millis(250),
+        "2 MiB steady-state transfer at 25 MB/s took too long ({steady_elapsed:?})"
+    );
+}

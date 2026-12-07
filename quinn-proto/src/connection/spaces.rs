@@ -359,7 +359,8 @@ impl PacketSpace {
             self.in_order_packets_since_reorder.saturating_add(count);
         if !current_srtt.is_zero()
             && self.reordering_rtt > 4 * current_srtt
-            && self.in_order_packets_since_reorder >= 32
+            && self.reordering_rtt > current_srtt + Duration::from_millis(20)
+            && self.in_order_packets_since_reorder >= REORDER_DECAY_MIN_PACKETS
         {
             self.reordering_threshold /= 2;
             self.reordering_rtt /= 2;
@@ -1523,5 +1524,41 @@ mod test {
             !out_d.undo_congestion,
             "evicted unacknowledged packet in the same recovery must poison spurious undo"
         );
+    }
+
+    #[test]
+    fn low_rtt_3_percent_reordering_retains_adaptive_threshold() {
+        let mut space = PacketSpace::new(Instant::now());
+        let srtt = Duration::from_micros(1160); // 1.16 ms cross-DC link
+        let reorder_rtt = Duration::from_millis(12); // > 4 * srtt (4.64 ms), within queue jitter
+
+        // Simulate 2,000 packets with ~3.13% reordering (1 out-of-order packet every 32 packets).
+        for round in 0..64 {
+            space.record_reordering(24, reorder_rtt, 3, false);
+            // 32..48 consecutive in-order packets arrive before the next reordered packet.
+            let in_order = if round % 2 == 0 { 32 } else { 48 };
+            space.on_in_order_acks(in_order, srtt, 3);
+            assert!(
+                space.effective_packet_threshold(3) >= 32,
+                "round {round}: low-RTT link must not clear adaptive reordering threshold every 32 packets, got {}",
+                space.effective_packet_threshold(3)
+            );
+        }
+
+        // Once reordering genuinely stops for sustained in-order windows, threshold decays cleanly.
+        for _ in 0..32 {
+            space.on_in_order_acks(REORDER_DECAY_MIN_PACKETS, srtt, 3);
+        }
+        assert_eq!(space.effective_packet_threshold(3), 3);
+        assert!(!space.has_reordering());
+
+        // A dual-path switch from 52 ms back to 0.85 ms (> srtt + 20 ms) still fast-decays after
+        // 256 consecutive in-order packets per step.
+        let short_srtt = Duration::from_micros(850);
+        space.record_reordering(96, Duration::from_millis(52), 3, false);
+        let initial = space.effective_packet_threshold(3);
+        assert!(initial >= 144);
+        space.on_in_order_acks(REORDER_DECAY_MIN_PACKETS, short_srtt, 3);
+        assert_eq!(space.effective_packet_threshold(3), initial / 2);
     }
 }

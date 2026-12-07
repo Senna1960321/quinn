@@ -225,6 +225,13 @@ impl Recv {
         }
     }
 
+    pub(super) fn buffered_bytes(&self) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        self.assembler.buffered_bytes()
+    }
+
     /// Compute the amount of flow control credit consumed, or return an error if more was consumed
     /// than issued
     fn credit_consumed_by(

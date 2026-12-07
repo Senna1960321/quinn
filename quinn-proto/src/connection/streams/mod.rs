@@ -195,6 +195,14 @@ impl RecvStream<'_> {
 
         Ok(Some(code))
     }
+
+    /// Number of unread bytes currently buffered for this stream
+    ///
+    /// Returns `0` if no unread data is buffered or if the stream has not been opened, has been
+    /// read to completion, or has been stopped or reset.
+    pub fn buffered_bytes(&self) -> usize {
+        self.state.recv_buffered_bytes(self.id)
+    }
 }
 
 /// Access to streams
@@ -256,6 +264,13 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
 
+        if !stream.is_writable() {
+            return Err(WriteError::ClosedStream);
+        }
+        if let Some(error_code) = stream.stop_reason {
+            return Err(WriteError::Stopped(error_code));
+        }
+
         if limit == 0 {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
@@ -263,7 +278,7 @@ impl<'a> SendStream<'a> {
             );
             if !stream.connection_blocked {
                 stream.connection_blocked = true;
-                self.state.connection_blocked.push(self.id);
+                self.state.connection_blocked.push_back(self.id);
             }
             // Only report blocking on the peer's limit, not on our own send window
             if self.state.data_sent == self.state.max_data
@@ -287,11 +302,13 @@ impl<'a> SendStream<'a> {
             }
             Err(e) => return Err(e),
         };
+        let priority = stream.priority;
         self.state.data_sent += written.bytes as u64;
         self.state.buffered_data += written.bytes as u64;
+        self.state.consume_drain_headroom(written.bytes as u64);
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state.pending.push_pending(self.id, priority);
         }
         Ok(written)
     }
@@ -349,8 +366,9 @@ impl<'a> SendStream<'a> {
         // Restore the portion of the send window consumed by the data that we aren't about to
         // send. We leave flow control alone because the peer's responsible for issuing additional
         // credit based on the final offset communicated in the RESET_STREAM frame we send.
-        self.state.buffered_data -= stream.pending.buffered();
+        let released = stream.pending.buffered();
         stream.reset();
+        self.state.release_buffered_send_data(released);
         self.pending.reset_stream.push((self.id, error_code));
 
         // Don't reopen an already-closed stream we haven't forgotten yet

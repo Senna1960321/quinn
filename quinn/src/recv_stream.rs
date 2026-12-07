@@ -54,6 +54,7 @@ pub struct RecvStream {
     stream: StreamId,
     is_0rtt: bool,
     all_data_read: bool,
+    is_stopped: bool,
     reset: Option<VarInt>,
 }
 
@@ -64,6 +65,7 @@ impl RecvStream {
             stream,
             is_0rtt,
             all_data_read: false,
+            is_stopped: false,
             reset: None,
         }
     }
@@ -275,12 +277,28 @@ impl RecvStream {
             return Ok(());
         }
         conn.inner.recv_stream(self.stream).stop(error_code)?;
+        let waker = conn.blocked_readers.remove(&self.stream);
         conn.wake();
-        self.all_data_read = true;
-        // Clean up shared state that might be left over from a cancalled read
-        // operation, so `drop` doesn't have to
-        conn.blocked_readers.remove(&self.stream);
+        self.is_stopped = true;
+        drop(conn);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         Ok(())
+    }
+
+    /// Number of unread bytes currently buffered for this stream, if the connection state lock is
+    /// immediately available.
+    ///
+    /// Returns `Some(0)` if no unread data is buffered or if the stream has not been opened, has
+    /// finished, or has been stopped or reset. Returns `None` only when the connection state lock
+    /// is currently contended.
+    pub fn buffered_bytes(&self) -> Option<usize> {
+        if self.all_data_read || self.is_stopped || self.reset.is_some() {
+            return Some(0);
+        }
+        let mut conn = self.conn.state.try_lock("RecvStream::buffered_bytes")?;
+        Some(conn.inner.recv_stream(self.stream).buffered_bytes())
     }
 
     /// Check if this stream has been opened during 0-RTT.
@@ -357,6 +375,9 @@ impl RecvStream {
         use proto::ReadError::*;
         use std::collections::hash_map::Entry;
 
+        if self.is_stopped {
+            return Poll::Ready(Err(ReadError::ClosedStream));
+        }
         if self.all_data_read {
             return Poll::Ready(Ok(None));
         }
@@ -535,7 +556,7 @@ impl tokio::io::AsyncRead for RecvStream {
 
 impl Drop for RecvStream {
     fn drop(&mut self) {
-        if self.all_data_read {
+        if self.all_data_read || self.is_stopped {
             debug_assert!(
                 !self
                     .conn
@@ -543,7 +564,7 @@ impl Drop for RecvStream {
                     .lock("RecvStream:drop")
                     .blocked_readers
                     .contains_key(&self.stream),
-                "Stream {} should not have a blocked reader when all data read is true",
+                "Stream {} should not have a blocked reader when all data read or stopped",
                 self.stream
             );
             return;

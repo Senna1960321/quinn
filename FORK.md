@@ -242,6 +242,44 @@ minor line (0.12) is a merge of that line, done when sail moves its
     `on_spurious_congestion_event`) instead of staying in `ProbeBw` with a
     collapsed or stale pre-outage model (sail#90).
 
+- **Low-RTT reordering persistence, ECN/pacer moderation, FIFO blocked-writer
+  scheduling, and non-blocking receive-buffer inspection** (`quinn`,
+  `quinn-proto`):
+  - *FIFO `connection_blocked` queue, progressive send-drain headroom, and
+    immediate `reset`/`stop` wakeups*: `StreamsState::connection_blocked` now
+    uses a FIFO `VecDeque` (`push_back` / `pop_front`) instead of a LIFO
+    `Vec::pop` stack so older blocked writers are never starved behind newly
+    blocked streams; while excess buffered send storage drains after a `cwnd`
+    reduction with writers waiting in `connection_blocked`,
+    `StreamsState::tick` retains up to half of each released allocation
+    (capped at `min(64 KiB, send_window_base / 16)`) instead of ratcheting
+    `send_window` down 1:1 to `buffered_data`; `quinn::SendStream::reset` and
+    `quinn::RecvStream::stop` now wake any registered `blocked_writers` /
+    `blocked_readers` waker immediately and surface `ClosedStream` even when
+    connection `write_limit() == 0`.
+  - *Low-RTT adaptive reordering decay guard*: `PacketSpace::on_in_order_acks`
+    now requires `reordering_rtt > current_srtt + 20 ms` and at least `256`
+    consecutive in-order packets for its fast-route-switch decay branch,
+    preserving fast convergence after a `50+ ms -> <1 ms` route switch while
+    preventing `<2 ms` paths with `5–15 ms` queue jitter and `~3%` packet
+    reordering from clearing `reordering_threshold` back to `3` every 32
+    packets.
+  - *`Bbr` ECN CE handling and controller-rate `Pacer` integration*:
+    `Bbr::on_congestion_event` no longer clears `prior_recovery` on zero-loss
+    ECN `CE` signals (preserving spurious persistent-congestion undo state),
+    and responds once per recovery round by exiting `>1.0` probing gains into
+    drain and reducing `cwnd` to `7/8` (floored at `min_cwnd`).
+    `Controller::pacing_rate` connects `Bbr`'s pacing rate (seeded from
+    non-`app_limited` bandwidth samples, with `ProbeRtt` floored at `4 * MTU` so
+    narrow links still drain standing queues) to `Pacer`, which clamps sub-2 ms
+    burst intervals to avoid `371 KB` zero-delay spikes and recovers elapsed
+    pacing tokens within `cwnd` headroom after local `WouldBlock` socket stalls.
+  - *Non-blocking `RecvStream::buffered_bytes()`*: `quinn_proto::RecvStream`
+    exposes `buffered_bytes() -> usize` from `Assembler`'s $O(1)$ counters,
+    and `quinn::RecvStream::buffered_bytes(&self) -> Option<usize>` reads it
+    via `try_lock()` (`Some(0)` when unopened, finished, stopped, or reset;
+    `None` only on lock contention).
+
 ## Ahead of the release
 
 The latest full upstream merge is the `0.11.x` line's tip as of

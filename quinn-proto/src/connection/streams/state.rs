@@ -109,7 +109,7 @@ pub struct StreamsState {
     /// Streams blocked on connection-level flow control or stream window space
     ///
     /// Streams are only added to this list when a write fails.
-    pub(super) connection_blocked: Vec<StreamId>,
+    pub(super) connection_blocked: VecDeque<StreamId>,
     /// Connection-level flow control budget dictated by the peer
     pub(super) max_data: u64,
     /// The initial receive window
@@ -154,6 +154,9 @@ pub struct StreamsState {
     receive_granted: u64,
     /// What `send_window` is above `send_window_base`, taken from the budget
     send_granted: u64,
+    /// Progressive write headroom retained above `buffered_data` while excess buffered data drains
+    /// and writers are waiting in `connection_blocked`
+    drain_headroom: u64,
     /// Since when, and from which total, reads count towards the connection window's next growth
     epoch: Option<(Instant, u64)>,
     /// Bytes read from all streams
@@ -190,7 +193,7 @@ impl StreamsState {
             send_streams: 0,
             pending: PendingStreamsQueue::new(),
             events: VecDeque::new(),
-            connection_blocked: Vec::new(),
+            connection_blocked: VecDeque::new(),
             max_data: 0,
             receive_window: receive_window.into(),
             local_max_data: receive_window.into(),
@@ -210,6 +213,7 @@ impl StreamsState {
             clock: None,
             receive_granted: 0,
             send_granted: 0,
+            drain_headroom: 0,
             epoch: None,
             bytes_read: 0,
             lent: 0,
@@ -277,6 +281,7 @@ impl StreamsState {
         self.send_streams = 0;
         self.data_sent = 0;
         self.buffered_data = 0;
+        self.drain_headroom = 0;
         self.connection_blocked.clear();
         self.data_blocked_limit = None;
     }
@@ -758,15 +763,15 @@ impl StreamsState {
         let id = frame.id;
         let buffered = stream.pending.buffered();
         let finished = stream.ack(frame);
-        self.buffered_data -= buffered - stream.pending.buffered();
-        if !finished {
-            // The stream is unfinished or may still need retransmits
-            return;
+        let released = buffered - stream.pending.buffered();
+        if finished {
+            entry.remove_entry();
+            self.release_buffered_send_data(released);
+            self.stream_freed(id, StreamHalf::Send);
+            self.events.push_back(StreamEvent::Finished { id });
+        } else {
+            self.release_buffered_send_data(released);
         }
-
-        entry.remove_entry();
-        self.stream_freed(id, StreamHalf::Send);
-        self.events.push_back(StreamEvent::Finished { id });
     }
 
     pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta) {
@@ -864,7 +869,7 @@ impl StreamsState {
                     // window. In order to get unblocked when the window relaxes
                     // it needs to be in the connection blocked list.
                     ss.connection_blocked = true;
-                    self.connection_blocked.push(id);
+                    self.connection_blocked.push_back(id);
                 }
             }
         } else if id.initiator() == self.side && self.is_local_unopened(id) {
@@ -893,7 +898,7 @@ impl StreamsState {
         }
 
         if self.write_limit() > 0 {
-            while let Some(id) = self.connection_blocked.pop() {
+            while let Some(id) = self.connection_blocked.pop_front() {
                 let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                     None => continue,
                     Some(s) => s,
@@ -1003,8 +1008,20 @@ impl StreamsState {
             - self.send_window_base;
         // Keep already-paid storage charged until ACKs or reset release it. An explicit
         // base reduction must not retroactively charge data accepted under the old base.
+        // While excess buffered storage drains with writers waiting in `connection_blocked`,
+        // retain up to half of each released block (capped at `MAX_SEND_DRAIN_HEADROOM`) so
+        // `tick` prior to `poll` does not ratchet `write_limit()` permanently to zero.
         let retained = self.buffered_data.saturating_sub(self.send_window_base);
-        let wanted = wanted.max(retained.min(self.send_granted));
+        if wanted >= retained {
+            self.drain_headroom = 0;
+        }
+        let drain_target = self
+            .buffered_data
+            .saturating_add(self.drain_headroom)
+            .saturating_sub(self.send_window_base);
+        let wanted = wanted
+            .max(retained.min(self.send_granted))
+            .max(drain_target.min(self.send_granted));
         if wanted > self.send_granted {
             if self.take(wanted - self.send_granted) {
                 self.send_granted = wanted;
@@ -1014,6 +1031,37 @@ impl StreamsState {
             self.send_granted = wanted;
         }
         self.send_window = self.send_window_base + self.send_granted;
+    }
+
+    pub(super) fn recv_buffered_bytes(&self, id: StreamId) -> usize {
+        self.recv
+            .get(&id)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.as_open_recv())
+            .map_or(0, Recv::buffered_bytes)
+    }
+
+    pub(super) fn release_buffered_send_data(&mut self, released: u64) {
+        let old_buffered = self.buffered_data;
+        self.buffered_data -= released;
+        if self.buffered_data == 0 {
+            self.drain_headroom = 0;
+            return;
+        }
+        if released > 0 && (!self.connection_blocked.is_empty() || self.drain_headroom > 0) {
+            let prev_free = self.send_window.saturating_sub(old_buffered);
+            let new_free = self.send_window.saturating_sub(self.buffered_data);
+            let freed_in_window = new_free.saturating_sub(prev_free);
+            let cap = (self.send_window_base / 16).min(MAX_SEND_DRAIN_HEADROOM);
+            self.drain_headroom = self
+                .drain_headroom
+                .saturating_add(freed_in_window.div_ceil(2))
+                .min(cap);
+        }
+    }
+
+    pub(super) fn consume_drain_headroom(&mut self, written: u64) {
+        self.drain_headroom = self.drain_headroom.saturating_sub(written);
     }
 
     /// Doubles a stream's receive window if it was read about as fast as data arrived
@@ -1257,6 +1305,9 @@ impl Drop for StreamsState {
 
 /// The smallest step a connection's receive window grows by when the budget is short
 const MIN_GROWTH: u64 = 16 * 1024;
+
+/// Maximum progressive write headroom retained while excess buffered send storage drains
+const MAX_SEND_DRAIN_HEADROOM: u64 = 64 * 1024;
 
 /// How much sending the peer's allowance may hold the send window open for
 ///
@@ -1881,7 +1932,7 @@ mod tests {
     }
 
     #[test]
-    fn shrinking_send_window_wakes_writer_only_after_drain() {
+    fn shrinking_send_window_grants_progressive_headroom_as_allocations_drain() {
         let budget = budget_of(960 * KIB);
         let (mut client, id) = full_budgeted_sender(&budget);
         let mut pending = Retransmits::default();
@@ -1898,19 +1949,29 @@ mod tests {
         );
         tick_small_send_window(&mut client);
         assert_eq!(client.poll(), None);
+
+        // A partial ACK that does not free the first 512 KiB allocation still yields 0 write room.
         client.received_ack_of(frame::StreamMeta {
             id,
-            offsets: 0..512 * KIB,
+            offsets: 0..256 * KIB,
             fin: false,
         });
         tick_small_send_window(&mut client);
         assert_eq!(client.poll(), None);
+        assert_eq!(*budget.held.lock().unwrap(), 960 * KIB);
+
+        // Once the first 512 KiB allocation drains, `tick` returns most of the released budget
+        // (`508 KiB` of `512 KiB`) while retaining `send_window_base / 16 = 4 KiB` of progressive
+        // write headroom across repeated ticks so blocked writers advance instead of freezing.
         client.received_ack_of(frame::StreamMeta {
             id,
-            offsets: 512 * KIB..1024 * KIB,
+            offsets: 256 * KIB..512 * KIB,
             fin: false,
         });
         tick_small_send_window(&mut client);
+        tick_small_send_window(&mut client);
+        assert_eq!(client.write_limit(), 4 * KIB);
+        assert_eq!(*budget.held.lock().unwrap(), 452 * KIB);
         assert_eq!(client.poll(), Some(StreamEvent::Writable { id }));
         assert_eq!(
             SendStream {
@@ -1919,10 +1980,202 @@ mod tests {
                 pending: &mut pending,
                 conn_state: &conn_state
             }
-            .write(&[7]),
-            Ok(1)
+            .write(&[7; (4 * KIB) as usize]),
+            Ok((4 * KIB) as usize)
         );
+        assert_eq!(client.write_limit(), 0);
+
+        // Drain the remaining storage and verify all granted budget is released.
+        let send = client.send.get_mut(&id).unwrap().as_mut().unwrap();
+        let _ = send.pending.poll_transmit((16 * KIB) as usize);
+        client.received_ack_of(frame::StreamMeta {
+            id,
+            offsets: 512 * KIB..(1024 * KIB + 4 * KIB),
+            fin: false,
+        });
+        tick_small_send_window(&mut client);
+        assert_eq!(client.buffered_data, 0);
         assert_eq!(*budget.held.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn connection_blocked_wakes_fifo_and_progresses_during_excess_drain() {
+        let budget = budget_of(960 * KIB);
+        let mut client = tuned(&budget);
+        client.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 8u32.into(),
+            ..TransportParameters::default()
+        });
+        client.tick(Instant::now(), Duration::from_millis(50), 512 * KIB);
+        assert_eq!(client.send_window, 1024 * KIB);
+
+        let mut pending = Retransmits::default();
+        let conn_state = ConnState::Established;
+        let bulk = Streams {
+            state: &mut client,
+            conn_state: &conn_state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        for _ in 0..16 {
+            assert_eq!(
+                SendStream {
+                    id: bulk,
+                    state: &mut client,
+                    pending: &mut pending,
+                    conn_state: &conn_state,
+                }
+                .write(&vec![0xAA; (64 * KIB) as usize]),
+                Ok((64 * KIB) as usize)
+            );
+        }
+        let send = client.send.get_mut(&bulk).unwrap().as_mut().unwrap();
+        assert_eq!(
+            send.pending.poll_transmit((1024 * KIB + 32) as usize).0,
+            0..1024 * KIB
+        );
+        assert_eq!(client.write_limit(), 0);
+
+        // Three streams block in order s1 -> s2 -> s3 while `write_limit() == 0`.
+        let mut waiters = Vec::new();
+        for _ in 0..3 {
+            let sid = Streams {
+                state: &mut client,
+                conn_state: &conn_state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+            assert_eq!(
+                SendStream {
+                    id: sid,
+                    state: &mut client,
+                    pending: &mut pending,
+                    conn_state: &conn_state,
+                }
+                .write(&[1; 1024]),
+                Err(WriteError::Blocked)
+            );
+            waiters.push(sid);
+        }
+
+        // Collapse cwnd while 1 MiB (> 64 KiB base) remains buffered, then drain one 64 KiB block.
+        tick_small_send_window(&mut client);
+        assert_eq!(client.poll(), None);
+        client.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: 0..64 * KIB,
+            fin: false,
+        });
+        tick_small_send_window(&mut client);
+        assert!(client.write_limit() >= 3 * 1024);
+        assert!(*budget.held.lock().unwrap() <= 960 * KIB);
+
+        // Must wake in strict FIFO order (s1, s2, s3), never LIFO (s3, s2, s1).
+        let woken = [client.poll(), client.poll(), client.poll()];
+        assert_eq!(
+            woken,
+            [
+                Some(StreamEvent::Writable { id: waiters[0] }),
+                Some(StreamEvent::Writable { id: waiters[1] }),
+                Some(StreamEvent::Writable { id: waiters[2] }),
+            ]
+        );
+        for &sid in &waiters {
+            assert_eq!(
+                SendStream {
+                    id: sid,
+                    state: &mut client,
+                    pending: &mut pending,
+                    conn_state: &conn_state,
+                }
+                .write(&[1; 1024]),
+                Ok(1024)
+            );
+        }
+    }
+
+    #[test]
+    fn recv_buffered_bytes_tracks_unread_ordered_unordered_stop_and_reset() {
+        let mut client = make(Side::Client);
+        let s0 = uni(0);
+        let s1 = uni(1);
+        let mut pending = Retransmits::default();
+
+        assert_eq!(
+            RecvStream {
+                id: s0,
+                state: &mut client,
+                pending: &mut pending,
+            }
+            .buffered_bytes(),
+            0
+        );
+
+        // Out-of-order + overlapping frames: [0..10] and [6..20] -> 20 unique unread bytes.
+        receive(&mut client, s0, 6, 14).unwrap();
+        receive(&mut client, s0, 0, 10).unwrap();
+        assert_eq!(
+            RecvStream {
+                id: s0,
+                state: &mut client,
+                pending: &mut pending,
+            }
+            .buffered_bytes(),
+            20
+        );
+
+        // Read 8 bytes -> 12 unread bytes remain.
+        {
+            let mut recv = RecvStream {
+                id: s0,
+                state: &mut client,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(chunks.next(8).unwrap().unwrap().bytes.len(), 8);
+            let _ = chunks.finalize();
+        }
+        assert_eq!(
+            RecvStream {
+                id: s0,
+                state: &mut client,
+                pending: &mut pending,
+            }
+            .buffered_bytes(),
+            12
+        );
+
+        // Stopping discards buffered bytes -> 0.
+        RecvStream {
+            id: s0,
+            state: &mut client,
+            pending: &mut pending,
+        }
+        .stop(0u32.into())
+        .unwrap();
+        assert_eq!(
+            RecvStream {
+                id: s0,
+                state: &mut client,
+                pending: &mut pending,
+            }
+            .buffered_bytes(),
+            0
+        );
+
+        // Peer RESET_STREAM discards buffered bytes -> 0.
+        receive(&mut client, s1, 0, 32).unwrap();
+        assert_eq!(client.recv_buffered_bytes(s1), 32);
+        let _ = client
+            .received_reset(frame::ResetStream {
+                id: s1,
+                error_code: 0u32.into(),
+                final_offset: 32u32.into(),
+            })
+            .unwrap();
+        assert_eq!(client.recv_buffered_bytes(s1), 0);
     }
 
     #[test]

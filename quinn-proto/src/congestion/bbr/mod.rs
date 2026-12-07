@@ -73,6 +73,7 @@ pub struct Bbr {
     max_sent_packet_number: u64,
     cwnd: u64,
     prior_recovery: Option<PriorRecovery>,
+    ecn_recovery_start: Option<Instant>,
     has_persistent_congestion_reset: bool,
     current_round_trip_end_packet_number: u64,
     round_start_acked: u64,
@@ -124,6 +125,7 @@ impl Bbr {
             max_sent_packet_number: 0,
             cwnd: initial_window,
             prior_recovery: None,
+            ecn_recovery_start: None,
             has_persistent_congestion_reset: false,
             current_round_trip_end_packet_number: 0,
             round_start_acked: 0,
@@ -322,13 +324,18 @@ impl Bbr {
 
     fn get_probe_rtt_cwnd(&self) -> u64 {
         const K_MODERATE_PROBE_RTT_MULTIPLIER: f32 = 0.75;
+        const PROBE_RTT_MIN_WINDOW_PACKETS: u64 = 4;
+        let probe_min = PROBE_RTT_MIN_WINDOW_PACKETS * self.current_mtu;
         if PROBE_RTT_BASED_ON_BDP {
-            return self.get_target_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER);
+            let cwnd = self.bdp_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER);
+            if cwnd > 0 {
+                return cwnd.max(probe_min);
+            }
         }
-        self.min_cwnd
+        probe_min
     }
 
-    fn calculate_pacing_rate(&mut self) {
+    fn calculate_pacing_rate(&mut self, app_limited: bool) {
         let bw = self.max_bandwidth.get_estimate();
         if bw == 0 {
             return;
@@ -339,17 +346,10 @@ impl Bbr {
             return;
         }
 
-        // Pace at the rate of initial_window / RTT as soon as RTT measurements are
-        // available.
-        if self.pacing_rate == 0 && self.min_rtt.as_nanos() != 0 {
-            let seed_window = if self.has_persistent_congestion_reset {
-                self.min_cwnd
-            } else {
-                self.init_cwnd
-            };
-            self.pacing_rate = BandwidthEstimation::bw_from_delta(seed_window, self.min_rtt)
-                .unwrap()
-                .max(target_rate);
+        if self.pacing_rate == 0 {
+            if !app_limited {
+                self.pacing_rate = target_rate;
+            }
             return;
         }
 
@@ -357,6 +357,11 @@ impl Bbr {
         if self.pacing_rate < target_rate {
             self.pacing_rate = target_rate;
         }
+    }
+
+    fn in_ecn_recovery(&self, sent: Instant) -> bool {
+        self.ecn_recovery_start
+            .is_some_and(|recovery_start| sent <= recovery_start)
     }
 
     fn calculate_cwnd(&mut self, bytes_acked: u64, excess_acked: u64) {
@@ -372,6 +377,10 @@ impl Bbr {
             // Add the most recent excess acked.  Because CWND never decreases in
             // STARTUP, this will automatically create a very localized max filter.
             target_window += excess_acked;
+        }
+        if self.ecn_recovery_start.is_some() {
+            self.cwnd = self.cwnd.min(target_window).max(min_cwnd);
+            return;
         }
         // Instead of immediately setting the target CWND as the new one, BBR grows
         // the CWND towards |target_window| by only increasing it |bytes_acked| at a
@@ -449,6 +458,12 @@ impl Controller for Bbr {
     ) {
         self.max_bandwidth.on_ack(now, bytes, pn, space);
         self.acked_bytes += bytes;
+        if self
+            .ecn_recovery_start
+            .is_some_and(|recovery_start| sent > recovery_start)
+        {
+            self.ecn_recovery_start = None;
+        }
         let sample = rtt.latest();
         self.ack_min_rtt = Some(self.ack_min_rtt.map_or(sample, |min| min.min(sample)));
         if space == SpaceId::Data {
@@ -623,7 +638,7 @@ impl Controller for Bbr {
         self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, min_rtt_expired);
 
         // After the model is updated, recalculate the pacing rate and congestion window.
-        self.calculate_pacing_rate();
+        self.calculate_pacing_rate(app_limited);
         self.calculate_cwnd(bytes_acked, excess_acked);
 
         self.prev_in_flight_count = in_flight;
@@ -651,6 +666,7 @@ impl Controller for Bbr {
                     recovery_start: now,
                 });
             }
+            self.ecn_recovery_start = None;
             self.has_persistent_congestion_reset = true;
             self.cwnd = self.min_cwnd;
             self.max_bandwidth.reset_max_filter();
@@ -663,6 +679,28 @@ impl Controller for Bbr {
             self.round_start_acked = self.acked_bytes;
             self.round_start_in_flight = self.min_cwnd;
             self.enter_startup_mode();
+        } else if lost_bytes == 0 {
+            if !self.in_ecn_recovery(sent) {
+                self.ecn_recovery_start = Some(now);
+                if self.max_bandwidth.get_estimate() > 0 {
+                    match self.mode {
+                        Mode::Startup => {
+                            self.is_at_full_bandwidth = true;
+                            self.mode = Mode::Drain;
+                            self.pacing_gain = self.drain_gain;
+                            self.cwnd_gain = self.high_cwnd_gain;
+                        }
+                        Mode::ProbeBw if self.pacing_gain > 1.0 => {
+                            self.current_cycle_offset = 1;
+                            self.last_cycle_start = Some(now);
+                            self.pacing_gain = K_PACING_GAIN[1];
+                        }
+                        _ => {}
+                    }
+                }
+                self.cwnd = (self.cwnd * 7 / 8).max(self.min_cwnd);
+                self.calculate_pacing_rate(false);
+            }
         } else if self
             .prior_recovery
             .is_some_and(|prior| sent > prior.recovery_start)
@@ -706,6 +744,10 @@ impl Controller for Bbr {
             return self.get_probe_rtt_cwnd();
         }
         self.cwnd
+    }
+
+    fn pacing_rate(&self) -> Option<u64> {
+        (self.pacing_rate > 0).then_some(self.pacing_rate)
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -1904,5 +1946,65 @@ mod tests {
             saw_cruise_floor,
             "ProbeBw must return to 8 * MTU (9.6 KB) outside the 1.25x probe phase"
         );
+    }
+
+    #[test]
+    fn ecn_ce_moderates_gain_once_per_round_and_preserves_prior_recovery() {
+        let mut now = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let path_rtt = Duration::from_micros(1160);
+        let mut rtt = RttEstimator::new(path_rtt);
+        let mut pn = 0u64;
+        let spacing = Duration::from_micros(40); // ~30 MB/s
+
+        now = run_dual_path_transfer(
+            &mut bbr, &mut rtt, now, &mut pn, 1500, spacing, path_rtt, path_rtt, 0, false,
+        );
+        assert_eq!(bbr.mode, Mode::ProbeBw);
+        // Force into the 1.25x probe phase.
+        bbr.current_cycle_offset = 0;
+        bbr.pacing_gain = K_PACING_GAIN[0];
+        bbr.last_cycle_start = Some(now);
+        bbr.calculate_pacing_rate(false);
+
+        let pre_ecn_cwnd = bbr.window();
+        let pre_ecn_rate = bbr.pacing_rate().unwrap();
+        assert!(bbr.pacing_gain > 1.0);
+
+        // First ECN CE signal in this round exits 1.25x probing into 0.75x drain and cuts cwnd 7/8.
+        let sent_in_flight = now;
+        now += Duration::from_micros(500);
+        bbr.on_congestion_event(now, sent_in_flight, false, 0);
+        let expected_cwnd = (pre_ecn_cwnd * 7 / 8).max(bbr.min_cwnd);
+        assert_eq!(bbr.window(), expected_cwnd);
+        assert!(bbr.pacing_gain < 1.0);
+        assert!(bbr.pacing_rate().unwrap() < pre_ecn_rate);
+
+        // Additional ECN CE marks for packets sent before `ecn_recovery_start` must not double-cut.
+        now += Duration::from_micros(200);
+        bbr.on_congestion_event(now, sent_in_flight, false, 0);
+        assert_eq!(bbr.window(), expected_cwnd);
+
+        // Spurious persistent congestion followed by an ECN CE mark must NOT clobber
+        // `prior_recovery`, allowing `on_spurious_congestion_event` to restore the pre-reset model.
+        let saved_bw = bbr.max_bandwidth.get_estimate();
+        let loss_sent = now + Duration::from_millis(2);
+        now += Duration::from_millis(90);
+        bbr.on_congestion_event(now, loss_sent, true, 8 * 1200);
+        assert_eq!(bbr.window(), bbr.min_cwnd);
+        assert_eq!(bbr.max_bandwidth.get_estimate(), 0);
+
+        let ecn_after_reset_sent = now + Duration::from_millis(1);
+        now += Duration::from_millis(2);
+        bbr.on_congestion_event(now, ecn_after_reset_sent, false, 0);
+        assert!(
+            bbr.prior_recovery.is_some(),
+            "ECN CE (lost_bytes == 0) must never wipe out prior_recovery"
+        );
+
+        bbr.on_spurious_congestion_event();
+        assert_eq!(bbr.window(), expected_cwnd);
+        assert_eq!(bbr.max_bandwidth.get_estimate(), saved_bw);
+        assert_eq!(bbr.mode, Mode::ProbeBw);
     }
 }

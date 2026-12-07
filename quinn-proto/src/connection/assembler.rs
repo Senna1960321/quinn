@@ -202,7 +202,7 @@ impl Assembler {
         // `self.end - self.bytes_read` as an upper bound of buffered unique
         // bytes. This will cause a defragmentation if the amount of duplicate
         // bytes exceedes a proportion of the receive window size.
-        let buffered = self.buffered.min((self.end - self.bytes_read) as usize);
+        let buffered = self.buffered_bytes();
         let over_allocation = self.allocated - buffered;
         // Rationale: on the one hand, we want to defragment rarely, ideally never
         // in non-pathological scenarios. However, a pathological or malicious
@@ -227,6 +227,13 @@ impl Assembler {
     /// Number of bytes consumed by the application
     pub(super) fn bytes_read(&self) -> u64 {
         self.bytes_read
+    }
+
+    /// Number of unread unique bytes currently buffered
+    pub(super) fn buffered_bytes(&self) -> usize {
+        let unread_span =
+            usize::try_from(self.end.saturating_sub(self.bytes_read)).unwrap_or(usize::MAX);
+        self.buffered.min(unread_span)
     }
 
     /// Discard all buffered data

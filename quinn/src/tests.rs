@@ -2025,3 +2025,147 @@ async fn buffered_transmit_would_block_excludes_socket_wait_from_rtt_and_bbr() {
     client_conn.close(0u32.into(), b"done");
     drop(server_conn);
 }
+
+#[tokio::test]
+async fn reset_and_stop_wake_blocked_streams_and_buffered_bytes_reports_unread() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+
+    let mut transport = TransportConfig::default();
+    transport.send_window(16 * 1024);
+    let transport = Arc::new(transport);
+
+    let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
+    let mut server_config =
+        crate::ServerConfig::with_single_cert(vec![factory.cert.cert.der().clone()], key).unwrap();
+    server_config.transport_config(transport.clone());
+    let server = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config),
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(factory.cert.cert.der().clone()).unwrap();
+    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    client_config.transport_config(transport);
+    let mut client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    client.set_default_client_config(client_config);
+
+    let (client_conn, server_conn) = tokio::join!(
+        async {
+            client
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        },
+        async { server.accept().await.unwrap().await.unwrap() }
+    );
+
+    // 1) Fill the connection's 16 KiB send window on `filler` so `victim_send` blocks on
+    // `write_limit() == 0`, then verify `victim_send.reset(0)` immediately wakes its waker and
+    // causes a subsequent `poll_write` to error with `WriteError::ClosedStream` even while
+    // `filler` still holds the entire connection send window.
+    let mut filler = client_conn.open_uni().await.unwrap();
+    let (mut victim_send, mut victim_recv) = client_conn.open_bi().await.unwrap();
+    assert_eq!(victim_recv.buffered_bytes(), Some(0));
+
+    let fill_buf = [0x42u8; 16 * 1024];
+    {
+        let (noop, _) = new_count_waker();
+        let mut cx = Context::from_waker(&noop);
+        loop {
+            match Pin::new(&mut filler).poll_write(&mut cx, &fill_buf) {
+                Poll::Ready(Ok(_)) => continue,
+                Poll::Pending => break,
+                Poll::Ready(Err(e)) => panic!("unexpected filler write error: {e}"),
+            }
+        }
+    }
+
+    let (write_waker, write_wakes) = new_count_waker();
+    {
+        let mut cx = Context::from_waker(&write_waker);
+        assert!(matches!(
+            Pin::new(&mut victim_send).poll_write(&mut cx, b"blocked"),
+            Poll::Pending
+        ));
+    }
+    assert_eq!(write_wakes.wakes(), 0);
+    victim_send.reset(0u32.into()).unwrap();
+    assert_eq!(
+        write_wakes.wakes(),
+        1,
+        "SendStream::reset must immediately wake a blocked writer"
+    );
+    {
+        let mut cx = Context::from_waker(&write_waker);
+        assert_eq!(
+            Pin::new(&mut victim_send).poll_write(&mut cx, b"blocked"),
+            Poll::Ready(Err(crate::WriteError::ClosedStream))
+        );
+    }
+
+    // 2) Verify `RecvStream::buffered_bytes()` tracks unread buffered bytes without blocking,
+    // returns `None` under lock contention, and `RecvStream::stop` immediately wakes a blocked
+    // reader with `ReadError::ClosedStream`.
+    let (mut srv_send, _srv_recv) = server_conn.accept_bi().await.unwrap();
+    srv_send.write_all(b"hello world").await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while victim_recv.buffered_bytes() != Some(11) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("client did not receive 11 buffered bytes");
+
+    let mut head = [0u8; 5];
+    victim_recv.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head, b"hello");
+    assert_eq!(victim_recv.buffered_bytes(), Some(6));
+
+    // Contention check: holding the connection state mutex causes `buffered_bytes()` to return `None`.
+    {
+        let _guard = client_conn.0.state.lock("test_contention");
+        assert_eq!(victim_recv.buffered_bytes(), None);
+    }
+
+    let mut rest = [0u8; 6];
+    victim_recv.read_exact(&mut rest).await.unwrap();
+    assert_eq!(&rest, b" world");
+    assert_eq!(victim_recv.buffered_bytes(), Some(0));
+
+    let (read_waker, read_wakes) = new_count_waker();
+    {
+        let mut cx = Context::from_waker(&read_waker);
+        let mut buf = [0u8; 16];
+        assert!(matches!(
+            victim_recv.poll_read(&mut cx, &mut buf),
+            Poll::Pending
+        ));
+    }
+    assert_eq!(read_wakes.wakes(), 0);
+    victim_recv.stop(0u32.into()).unwrap();
+    assert_eq!(
+        read_wakes.wakes(),
+        1,
+        "RecvStream::stop must immediately wake a blocked reader"
+    );
+    assert_eq!(victim_recv.buffered_bytes(), Some(0));
+    {
+        let mut cx = Context::from_waker(&read_waker);
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            victim_recv.poll_read(&mut cx, &mut buf),
+            Poll::Ready(Err(crate::ReadError::ClosedStream))
+        );
+    }
+
+    client_conn.close(0u32.into(), b"done");
+    server_conn.close(0u32.into(), b"done");
+}

@@ -645,6 +645,7 @@ impl Connection {
                         bytes_to_send,
                         self.path.current_mtu(),
                         self.path.congestion.window(),
+                        self.path.congestion.pacing_rate(),
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
@@ -1106,17 +1107,28 @@ impl Connection {
         }
 
         self.reset_keep_alive(now);
-        if last.path_generation == current_gen && flushed_data_ack_eliciting {
-            let other_in_flight = self
-                .path
-                .in_flight
-                .bytes
-                .saturating_sub(flushed_current_path_bytes);
-            self.path.congestion.on_packets_flushed(
+        if last.path_generation == current_gen {
+            if flushed_data_ack_eliciting {
+                let other_in_flight = self
+                    .path
+                    .in_flight
+                    .bytes
+                    .saturating_sub(flushed_current_path_bytes);
+                self.path.congestion.on_packets_flushed(
+                    now,
+                    last.first_pn[SpaceId::Data as usize],
+                    other_in_flight,
+                    flushed_current_path_bytes,
+                );
+            }
+            self.path.pacing.on_socket_stall(
+                now.saturating_duration_since(last.sent_at),
+                self.path.rtt.get(),
+                self.path.current_mtu(),
+                self.path.congestion.window(),
+                self.path.in_flight.bytes,
+                self.path.congestion.pacing_rate(),
                 now,
-                last.first_pn[SpaceId::Data as usize],
-                other_in_flight,
-                flushed_current_path_bytes,
             );
         }
         self.set_loss_detection_timer(now);

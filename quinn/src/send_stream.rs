@@ -206,7 +206,12 @@ impl SendStream {
             return Ok(());
         }
         conn.inner.send_stream(self.stream).reset(error_code)?;
+        let waker = conn.blocked_writers.remove(&self.stream);
         conn.wake();
+        drop(conn);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         Ok(())
     }
 
