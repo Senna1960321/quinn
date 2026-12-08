@@ -284,8 +284,7 @@ minor line (0.12) is a merge of that line, done when sail moves its
 
 The latest full upstream merge is the `0.11.x` line's tip as of
 2026-10-22. The crates include the upstream fixes below beyond their
-releases on crates.io, with three later fixes selectively backported
-on 2026-11-04:
+releases on crates.io, with selected later fixes backported individually:
 
 - `quinn` is 0.11.12 and these fixes:
   - `bcd86796`, `handshake_data` is cancellation-safe: retrying it after
@@ -303,6 +302,10 @@ on 2026-11-04:
     reach the endpoint instead of being retried in the Tokio and
     async-io runtime loops.
 - `quinn-proto` is 0.11.19 and these fixes:
+  - `e533a3fd` (backport, 2026-12-09), a first stream FIN cannot declare
+    a final size below data already received. The validation preserves
+    the receive-state invariant for both receiving and stopped streams
+    (sail#101).
   - `50f5519c`, an illegal ordered read leaves the receive state as it
     was.
   - `5303ccc1`, switching a stream to unordered drops duplicates of
